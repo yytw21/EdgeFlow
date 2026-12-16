@@ -1,0 +1,10 @@
+[package]
+name = "edgeflow-host"
+version = "1.0.0"
+edition = "2021"
+description = "EdgeFlow Windows host: WH_MOUSE_LL / WH_KEYBOARD_LL edge topology state machine and WASAPI audio mixer"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

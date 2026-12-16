@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="edgeflow_a11y_desc">EdgeFlow L1 免开发者选项兼容悬浮光标与手势操控服务</string>
+    <string name="edgeflow_ime_name">EdgeFlow 无线键盘输入法</string>
+</resources>

@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/target/
+
+# Android / Gradle
+**/build/
+**/.gradle/
+**/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+.idea/
+*.iml
+.kotlin/
+
+# Native build output
+native/**/build/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

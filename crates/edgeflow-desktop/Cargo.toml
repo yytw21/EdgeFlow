@@ -1,0 +1,11 @@
+[package]
+name = "edgeflow-desktop"
+version = "2.0.0"
+edition = "2021"
+description = "EdgeFlow 2.0 Windows GUI Control Panel"
+
+[dependencies]
+edgeflow-protocol = { path = "../edgeflow-protocol" }
+edgeflow-net = { path = "../edgeflow-net" }
+edgeflow-hid-pc = { path = "../edgeflow-hid-pc" }
+edgeflow-media-pc = { path = "../edgeflow-media-pc" }

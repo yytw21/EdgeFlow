@@ -1,0 +1,8 @@
+[package]
+name = "edgeflow-net"
+version = "2.0.0"
+edition = "2021"
+description = "EdgeFlow 2.0 network layer: IP_UNICAST_IF VPN bypass, multi-link routing, TCP file-drop pre-uploader"
+
+[dependencies]
+edgeflow-protocol = { path = "../edgeflow-protocol" }
