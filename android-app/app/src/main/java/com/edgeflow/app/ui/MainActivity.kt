@@ -29,10 +29,10 @@ import androidx.appcompat.app.AppCompatActivity
 import com.edgeflow.app.audio_streamer.AudioCaptureStreamer
 import com.edgeflow.app.audio_streamer.AudioPlaybackService
 import com.edgeflow.app.camera_streamer.Camera2Streamer
-import com.edgeflow.app.drop.FileDropServer
 import com.edgeflow.app.touchpad_airmouse.AirMouseEngine
 import com.edgeflow.app.transport.EdgeFlowClient
 import com.edgeflow.app.transport.EdgeFlowConnectionService
+import com.edgeflow.app.transport.EdgeLinkCrypto
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
@@ -41,10 +41,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var airMouse: AirMouseEngine
     private lateinit var camStreamer: Camera2Streamer
     private lateinit var audioStreamer: AudioCaptureStreamer
-    private lateinit var dropServer: FileDropServer
     private lateinit var vibrator: Vibrator
 
-    private var hostIp = "192.168.137.1"
     private var airMouseOn = false
     private var touchpadDpi = 1.55f
     private var inFullscreenKeyboard = false
@@ -75,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = Color.parseColor("#0B0D12")
         touchpadDpi = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).getFloat("dpi", 1.55f)
 
-        client = EdgeFlowClient(hostIp)
+        client = EdgeFlowClient()
         airMouse = AirMouseEngine(this) { dx, dy -> client.sendHidMove(dx, dy) }
         camStreamer = Camera2Streamer(this, client)
         audioStreamer = AudioCaptureStreamer(client)
@@ -110,31 +108,24 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val ipChip = TextView(this).apply {
-            text = "$hostIp  ✎"
+            text = "🔒 ${EdgeFlowConnectionService.localFingerprint(this@MainActivity)}"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12f
             background = pillBg("#1E2433", 12)
             setPadding(dp(10), dp(5), dp(10), dp(5))
-            setOnClickListener { showIpDialog(this) }
+            setOnClickListener { showTrustedPcsDialog() }
         }
         topBar.addView(dot); topBar.addView(brand); topBar.addView(ipChip)
         root.addView(topBar)
 
-        client.onHostDiscovered = { ip, pcName ->
-            runOnUiThread {
-                hostIp = ip
-                ipChip.text = "$ip  ✎"
-                statusLine.text = "已自动发现电脑：$pcName ($ip)"
-            }
-        }
         EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, tier ->
             runOnUiThread {
                 if (connected) {
                     dot.background = pillBg("#22C55E", 10)
-                    statusLine.text = "EdgeLink v2 已加密直连：$pcName · 光标等级 $tier"
+                    statusLine.text = "EdgeLink/3 端到端加密已连接：$pcName · 光标等级 $tier"
                 } else {
                     dot.background = pillBg("#F59E0B", 10)
-                    statusLine.text = "等待电脑自动发现与免 ADB 直连 ($tier)"
+                    statusLine.text = "等待电脑连接 · 新电脑需双端输入验证码 ($tier)"
                 }
             }
         }
@@ -499,28 +490,22 @@ class MainActivity : AppCompatActivity() {
         })
 
         setContentView(root)
-        client.setHost(hostIp)
+        EdgeFlowConnectionService.onCamCtrlReceived = { json -> runOnUiThread { handleCamCtrl(json) } }
+        EdgeFlowConnectionService.onDropStatus = { msg -> runOnUiThread { statusLine.text = msg } }
+    }
 
-        dropServer = FileDropServer(
-            context = this,
-            port = 27201,
-            onCamCtrl = { json ->
-                if (json.contains("center_stage")) camStreamer.centerStageEnabled = json.contains("true")
-                else if (json.contains("front_back")) camStreamer.switchFrontBack()
-                else if (json.contains("switch_lens")) camStreamer.switchLens()
-                else if (json.contains("rotate")) camStreamer.rotate90()
-                else if (json.contains("zoom_in")) camStreamer.setZoom(camStreamer.getZoomRatio() + 0.5f)
-                else if (json.contains("zoom_out")) camStreamer.setZoom(camStreamer.getZoomRatio() - 0.5f)
-                else if (json.contains("\"zoom\"")) {
-                    Regex("\"ratio\"\\s*:\\s*([0-9.]+)").find(json)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let {
-                        camStreamer.setZoom(it)
-                    }
-                }
-                else if (json.contains("torch")) camStreamer.toggleTorch()
-            },
-            onStatus = { msg -> runOnUiThread { statusLine.text = msg } }
-        )
-        dropServer.start()
+    private fun handleCamCtrl(json: String) {
+        val cmd = try { org.json.JSONObject(json) } catch (_: Throwable) { return }
+        when (cmd.optString("cmd")) {
+            "center_stage" -> camStreamer.centerStageEnabled = cmd.optBoolean("enabled", false)
+            "front_back" -> camStreamer.switchFrontBack()
+            "switch_lens" -> camStreamer.switchLens()
+            "rotate" -> camStreamer.rotate90()
+            "zoom_in" -> camStreamer.setZoom(camStreamer.getZoomRatio() + 0.5f)
+            "zoom_out" -> camStreamer.setZoom(camStreamer.getZoomRatio() - 0.5f)
+            "zoom" -> cmd.optDouble("ratio", Double.NaN).takeIf { !it.isNaN() }?.let { camStreamer.setZoom(it.toFloat()) }
+            "torch" -> camStreamer.toggleTorch()
+        }
     }
 
     private fun buildHidTab(): FrameLayout = FrameLayout(this).apply {
@@ -687,7 +672,7 @@ class MainActivity : AppCompatActivity() {
                 statusLine.text = "手机接收电脑声音已暂停"
             } else {
                 AudioPlaybackService.start(this@MainActivity); pill.text = "接收中"; pill.background = pillBg("#2563EB", 14)
-                statusLine.text = "后台音频保活服务已开启 (UDP :27202)"
+                statusLine.text = "后台音频保活服务已开启"
             }
         }.also { card ->
             val pill = card.getChildAt(1) as? TextView
@@ -747,7 +732,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         inner.addView(syncCard("跨屏拖拽原片直投", "电脑拖入屏幕边缘自动写入相册第 1 格 (IS_PENDING 1→0)", "监听中") {
-            statusLine.text = "FileDropServer 正在监听 :27201，随时接收电脑拖拽原片"
+            statusLine.text = "跨屏拖拽经加密会话传输，连接电脑后即可使用"
         })
 
         inner.addView(syncCard("L1 免开发者选项光标", "开启 EdgeFlow 无障碍服务即可显示悬浮鼠标", "去开启") {
@@ -762,6 +747,13 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {}
         })
 
+        inner.addView(syncCard("自动保持无线调试 (可选)", "开启后会定期重新打开系统无线调试；默认关闭，会扩大攻击面", "切换") {
+            val prefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
+            val on = !prefs.getBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, false)
+            prefs.edit().putBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, on).apply()
+            statusLine.text = if (on) "已开启自动保持无线调试" else "已关闭自动保持无线调试"
+        })
+
         inner.addView(syncCard("L2 无线调试扫码激活", "前往开发者选项 → 无线调试，扫描电脑端二维码", "去扫码") {
             try {
                 startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
@@ -771,18 +763,32 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun showIpDialog(chip: TextView) {
-        val input = EditText(this).apply { setText(hostIp) }
+    private fun showTrustedPcsDialog() {
+        val pcs = EdgeLinkCrypto.trustedPcs(this)
+        val fp = EdgeFlowConnectionService.localFingerprint(this)
+        if (pcs.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("设备信任")
+                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。电脑首次连接时，双方会同时弹出 6 位一次性验证码，互相输入并确认后才会建立连接。")
+                .setPositiveButton("好", null)
+                .show()
+            return
+        }
+        val labels = pcs.map { "${it.name}  (${EdgeLinkCrypto.fingerprint(EdgeLinkCrypto.hexToKey32(it.staticPubHex) ?: ByteArray(32))})" }
         AlertDialog.Builder(this)
-            .setTitle("连接电脑 IP")
-            .setView(input)
-            .setPositiveButton("连接") { _, _ ->
-                hostIp = input.text.toString().trim()
-                chip.text = "$hostIp  ✎"
-                client.setHost(hostIp)
-                hapticClick()
+            .setTitle("受信任的电脑 · 点击移除")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val pc = pcs[which]
+                AlertDialog.Builder(this)
+                    .setMessage("移除对 ${pc.name} 的信任？下次连接需重新双端验证。")
+                    .setPositiveButton("移除") { _, _ ->
+                        EdgeLinkCrypto.forgetTrusted(this, pc.deviceId)
+                        statusLine.text = "已移除 ${pc.name} 的信任"
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton("关闭", null)
             .show()
     }
 
@@ -817,7 +823,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        dropServer.stop()
+        EdgeFlowConnectionService.onCamCtrlReceived = null
+        EdgeFlowConnectionService.onDropStatus = null
         airMouse.stop()
         camStreamer.stop()
         audioStreamer.stop()

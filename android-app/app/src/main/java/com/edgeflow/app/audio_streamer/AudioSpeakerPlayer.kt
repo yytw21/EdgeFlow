@@ -4,21 +4,19 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.util.Log
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetSocketAddress
-import java.net.SocketTimeoutException
 import java.util.TreeMap
 
 /**
- * Receives PC system audio (WASAPI Loopback 48kHz stereo) over UDP :27202:
+ * Plays PC system audio (WASAPI Loopback 48kHz stereo). Packets arrive only through the
+ * authenticated, AES-GCM protected EdgeLink session (see EdgeFlowConnectionService); this class
+ * no longer opens a network socket of its own.
  * - Decodes 4:1 IMA-ADPCM compressed packets (Magic 0xEF40, ~384kbps) with per-packet predictor state
  *   (backwards-compatible with raw PCM16 fallback).
  * - Uses a sequence-ordered Adaptive Jitter Buffer (~30ms pre-buffer, max 80ms cap) to eliminate
  *   Wi-Fi jitter pops/stutters while keeping end-to-end latency ultra-low.
  * - Auto-pauses AudioTrack when idle (>500ms) so it never holds the Bluetooth A2DP link unnecessarily.
  */
-class AudioSpeakerPlayer(private val port: Int = 27202) {
+class AudioSpeakerPlayer {
 
     companion object {
         private const val AUDIO_PKT_MAGIC = 0xEF40
@@ -35,8 +33,6 @@ class AudioSpeakerPlayer(private val port: Int = 27202) {
 
     @Volatile
     private var running = false
-    private var socket: DatagramSocket? = null
-    private var rxThread: Thread? = null
     private var playThread: Thread? = null
     private val jitterLock = Object()
     private val jitterQueue = TreeMap<Long, ShortArray>()
@@ -144,36 +140,6 @@ class AudioSpeakerPlayer(private val port: Int = 27202) {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        // Receiver thread: decodes IMA-ADPCM packets and inserts into sequence-ordered Jitter Buffer
-        rxThread = Thread({
-            try {
-                val listenPort = this@AudioSpeakerPlayer.port
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(listenPort))
-                    soTimeout = 500
-                }
-                socket = sock
-                Log.i("EdgeFlowAudio", "Listening for IMA-ADPCM 4:1 PC audio on UDP :$listenPort")
-                val buf = ByteArray(2048)
-                val pkt = DatagramPacket(buf, buf.size)
-                while (running) {
-                    try {
-                        sock.receive(pkt)
-                        if (pkt.length <= 0) continue
-                        ingestPacket(pkt.data, pkt.length)
-                    } catch (_: SocketTimeoutException) {
-                        // Idle timeout handled by playback thread
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.e("EdgeFlowAudio", "AudioSpeakerPlayer RX error: ${e.message}")
-            } finally {
-                synchronized(jitterLock) { jitterLock.notifyAll() }
-                try { socket?.close() } catch (_: Throwable) {}
-            }
-        }, "EdgeFlow-SpeakerRx").apply { isDaemon = true; start() }
-
         // Playback thread: drains Jitter Buffer smoothly into AudioTrack with 30ms pre-buffer
         playThread = Thread({
             var playing = false
@@ -228,10 +194,8 @@ class AudioSpeakerPlayer(private val port: Int = 27202) {
 
     fun stop() {
         running = false
-        try { socket?.close() } catch (_: Throwable) {}
-        rxThread?.join(300)
+        synchronized(jitterLock) { jitterLock.notifyAll() }
         playThread?.join(300)
-        rxThread = null
         playThread = null
     }
 }

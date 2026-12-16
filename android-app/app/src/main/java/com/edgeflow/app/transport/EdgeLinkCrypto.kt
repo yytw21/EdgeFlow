@@ -1,31 +1,69 @@
 package com.edgeflow.app.transport
 
 import android.content.Context
-import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.bouncycastle.math.ec.rfc7748.X25519
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
-import java.math.BigInteger
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicIntegerArray
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
- * Pure-Kotlin RFC 8439 ChaCha20 + RFC 7748 X25519 + EdgeLink v2 SAS & Encrypted TCP Framing.
- * Wire-compatible 1:1 with `crates/edgeflow-protocol/src/edgelink.rs`.
+ * EdgeLink/3 cryptography, wire-compatible with `crates/edgeflow-protocol/src/secure.rs`:
+ * X25519 (BouncyCastle, constant time) + commit/reveal handshake, HKDF-SHA256 key schedule,
+ * per-side 6-digit one-time codes, AES-256-GCM TCP frames with strict counters and UDP
+ * datagrams with a sliding replay window. There is no plaintext fallback anywhere.
  */
 object EdgeLinkCrypto {
 
-    private val P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
-    private val A24 = BigInteger.valueOf(121665)
+    const val PROTO = "edgelink/3"
+    const val TAG_LEN = 16
+    const val MAX_HANDSHAKE_MSG = 16 * 1024
+    const val MAX_SECURE_FRAME = 4 * 1024 * 1024
+
+    const val MSG_HELLO = 0x01
+    const val MSG_PAIR_CONFIRM = 0x02
+    const val MSG_AUTH_CONFIRM = 0x03
+    const val MSG_REVEAL = 0x05
+    const val MSG_PAIR_REJECT = 0x06
+
+    const val DIR_PC_TO_PHONE = 1
+    const val DIR_PHONE_TO_PC = 2
+
+    const val UDP_MAGIC = 0xEF20
+    const val UDP_HEADER_LEN = 16
+    const val FLAG_ENCRYPTED = 0x08
+
+    private val rng = SecureRandom()
+
+    // -----------------------------------------------------------------------
+    // Basics
+    // -----------------------------------------------------------------------
+
+    fun randomBytes(n: Int): ByteArray = ByteArray(n).also { rng.nextBytes(it) }
 
     fun bytesToHex(bytes: ByteArray): String {
         val hex = "0123456789abcdef"
         val sb = StringBuilder(bytes.size * 2)
         for (b in bytes) {
             val v = b.toInt() and 0xFF
-            sb.append(hex[v ushr 4])
-            sb.append(hex[v and 0x0F])
+            sb.append(hex[v ushr 4]).append(hex[v and 0x0F])
         }
         return sb.toString()
     }
@@ -42,277 +80,371 @@ object EdgeLinkCrypto {
         return out
     }
 
-    // -----------------------------------------------------------------------
-    // RFC 8439 ChaCha20
-    // -----------------------------------------------------------------------
+    fun hexToKey32(hex: String): ByteArray? = hexToBytes(hex)?.takeIf { it.size == 32 }
 
-    private fun rotl32(v: Int, c: Int): Int = (v shl c) or (v ushr (32 - c))
-
-    private fun quarterRound(s: IntArray, a: Int, b: Int, c: Int, d: Int) {
-        s[a] += s[b]; s[d] = rotl32(s[d] xor s[a], 16)
-        s[c] += s[d]; s[b] = rotl32(s[b] xor s[c], 12)
-        s[a] += s[b]; s[d] = rotl32(s[d] xor s[a], 8)
-        s[c] += s[d]; s[b] = rotl32(s[b] xor s[c], 7)
+    fun sha256(vararg parts: ByteArray): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        for (p in parts) md.update(p)
+        return md.digest()
     }
 
-    private fun le32(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or
-            ((b[off + 1].toInt() and 0xFF) shl 8) or
-            ((b[off + 2].toInt() and 0xFF) shl 16) or
-            ((b[off + 3].toInt() and 0xFF) shl 24)
-
-    private fun chacha20Block(key: ByteArray, counter: Int, nonce: ByteArray): ByteArray {
-        val state = IntArray(16)
-        state[0] = 0x61707865
-        state[1] = 0x3320646e
-        state[2] = 0x79622d32
-        state[3] = 0x6b206574
-        for (i in 0 until 8) state[4 + i] = le32(key, i * 4)
-        state[12] = counter
-        for (i in 0 until 3) state[13 + i] = le32(nonce, i * 4)
-
-        val w = state.copyOf()
-        repeat(10) {
-            quarterRound(w, 0, 4, 8, 12)
-            quarterRound(w, 1, 5, 9, 13)
-            quarterRound(w, 2, 6, 10, 14)
-            quarterRound(w, 3, 7, 11, 15)
-
-            quarterRound(w, 0, 5, 10, 15)
-            quarterRound(w, 1, 6, 11, 12)
-            quarterRound(w, 2, 7, 8, 13)
-            quarterRound(w, 3, 4, 9, 14)
-        }
-        val out = ByteArray(64)
-        for (i in 0 until 16) {
-            val v = w[i] + state[i]
-            out[i * 4] = (v and 0xFF).toByte()
-            out[i * 4 + 1] = ((v ushr 8) and 0xFF).toByte()
-            out[i * 4 + 2] = ((v ushr 16) and 0xFF).toByte()
-            out[i * 4 + 3] = ((v ushr 24) and 0xFF).toByte()
-        }
-        return out
+    private fun hmac(key: ByteArray, vararg parts: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        for (p in parts) mac.update(p)
+        return mac.doFinal()
     }
 
-    fun chacha20Xor(key: ByteArray, nonce: ByteArray, initialCounter: Int, data: ByteArray) {
-        var counter = initialCounter
-        var offset = 0
-        while (offset < data.size) {
-            val ks = chacha20Block(key, counter, nonce)
-            val n = minOf(64, data.size - offset)
-            for (i in 0 until n) {
-                data[offset + i] = (data[offset + i].toInt() xor ks[i].toInt()).toByte()
-            }
-            offset += n
+    private fun ascii(s: String) = s.toByteArray(Charsets.US_ASCII)
+
+    // -----------------------------------------------------------------------
+    // X25519 & identities
+    // -----------------------------------------------------------------------
+
+    fun x25519Public(secret: ByteArray): ByteArray =
+        ByteArray(32).also { X25519.scalarMultBase(secret, 0, it, 0) }
+
+    /** Returns null for low-order peer points (all-zero shared secret). */
+    fun x25519(secret: ByteArray, peerPub: ByteArray): ByteArray? {
+        val out = ByteArray(32)
+        return if (X25519.calculateAgreement(secret, 0, peerPub, 0, out, 0)) out else null
+    }
+
+    fun deviceIdFromPub(pub: ByteArray): String = bytesToHex(sha256(pub).copyOf(8))
+
+    fun fingerprint(pub: ByteArray): String {
+        val h = bytesToHex(sha256(pub).copyOf(6)).uppercase()
+        return "${h.substring(0, 4)}-${h.substring(4, 8)}-${h.substring(8, 12)}"
+    }
+
+    fun commitment(ephPub: ByteArray, nonce: ByteArray): ByteArray =
+        sha256(ascii("EdgeLink/3 commit"), ephPub, nonce)
+
+    fun transcriptHash(pcHello: ByteArray, phoneHello: ByteArray, reveal: ByteArray): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(ascii("EdgeLink/3 transcript"))
+        for (p in arrayOf(pcHello, phoneHello, reveal)) {
+            md.update(ByteBuffer.allocate(4).putInt(p.size).array())
+            md.update(p)
+        }
+        return md.digest()
+    }
+
+    // -----------------------------------------------------------------------
+    // Key schedule (RFC 5869 HKDF-SHA256)
+    // -----------------------------------------------------------------------
+
+    class SessionSecrets(
+        val th: ByteArray,
+        val tcpPcToPhone: ByteArray,
+        val tcpPhoneToPc: ByteArray,
+        val udpPcToPhone: ByteArray,
+        val udpPhoneToPc: ByteArray,
+        val confirmPc: ByteArray,
+        val confirmPhone: ByteArray,
+        /** Shown on the PC; the phone user types it. */
+        val codePc: String,
+        /** Shown on the phone; the PC user types it. */
+        val codePhone: String
+    )
+
+    private fun hkdfExpand(prk: ByteArray, info: String, len: Int): ByteArray {
+        val out = ByteArray(len)
+        var t = ByteArray(0)
+        var pos = 0
+        var counter = 1
+        while (pos < len) {
+            t = hmac(prk, t, ascii(info), byteArrayOf(counter.toByte()))
+            val n = minOf(t.size, len - pos)
+            System.arraycopy(t, 0, out, pos, n)
+            pos += n
             counter++
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // RFC 7748 X25519
-    // -----------------------------------------------------------------------
-
-    private fun decodeLittleEndian256(b: ByteArray, maskTopBit: Boolean): BigInteger {
-        val rev = ByteArray(32)
-        for (i in 0 until 32) rev[i] = b[31 - i]
-        if (maskTopBit) rev[0] = (rev[0].toInt() and 0x7F).toByte()
-        return BigInteger(1, rev)
-    }
-
-    private fun encodeLittleEndian256(v: BigInteger): ByteArray {
-        val modded = v.mod(P)
-        val raw = modded.toByteArray()
-        val out = ByteArray(32)
-        var dst = 0
-        for (i in raw.size - 1 downTo 0) {
-            if (dst < 32) {
-                out[dst++] = raw[i]
-            }
-        }
         return out
     }
 
-    fun x25519(scalar: ByteArray, uCoord: ByteArray): ByteArray {
-        val kBytes = scalar.copyOf(32)
-        kBytes[0] = (kBytes[0].toInt() and 248).toByte()
-        kBytes[31] = (kBytes[31].toInt() and 127).toByte()
-        kBytes[31] = (kBytes[31].toInt() or 64).toByte()
+    private fun sixDigits(b: ByteArray): String =
+        String.format("%06d", java.lang.Long.remainderUnsigned(ByteBuffer.wrap(b).long, 1_000_000L))
 
-        val x1 = decodeLittleEndian256(uCoord, maskTopBit = true)
-        var x2 = BigInteger.ONE
-        var z2 = BigInteger.ZERO
-        var x3 = x1
-        var z3 = BigInteger.ONE
-        var swap = 0
-
-        for (t in 254 downTo 0) {
-            val kt = (kBytes[t ushr 3].toInt() ushr (t and 7)) and 1
-            swap = swap xor kt
-            if (swap != 0) {
-                val tx = x2; x2 = x3; x3 = tx
-                val tz = z2; z2 = z3; z3 = tz
-            }
-            swap = kt
-
-            val a = x2.add(z2).mod(P)
-            val aa = a.multiply(a).mod(P)
-            val b = x2.subtract(z2).mod(P)
-            val bb = b.multiply(b).mod(P)
-            val e = aa.subtract(bb).mod(P)
-            val c = x3.add(z3).mod(P)
-            val d = x3.subtract(z3).mod(P)
-            val da = d.multiply(a).mod(P)
-            val cb = c.multiply(b).mod(P)
-            x3 = da.add(cb).mod(P).let { it.multiply(it).mod(P) }
-            z3 = x1.multiply(da.subtract(cb).mod(P).let { it.multiply(it).mod(P) }).mod(P)
-            x2 = aa.multiply(bb).mod(P)
-            z2 = e.multiply(aa.add(A24.multiply(e)).mod(P)).mod(P)
-        }
-        if (swap != 0) {
-            val tx = x2; x2 = x3; x3 = tx
-            val tz = z2; z2 = z3; z3 = tz
-        }
-        val invZ2 = z2.modPow(P.subtract(BigInteger.valueOf(2)), P)
-        return encodeLittleEndian256(x2.multiply(invZ2).mod(P))
+    fun deriveSession(dhEe: ByteArray, dhSs: ByteArray, th: ByteArray): SessionSecrets {
+        val prk = hmac(th, dhEe, dhSs) // HKDF-Extract(salt = th, ikm = dhEe || dhSs)
+        return SessionSecrets(
+            th = th,
+            tcpPcToPhone = hkdfExpand(prk, "edgelink3 tcp pc->phone", 32),
+            tcpPhoneToPc = hkdfExpand(prk, "edgelink3 tcp phone->pc", 32),
+            udpPcToPhone = hkdfExpand(prk, "edgelink3 udp pc->phone", 32),
+            udpPhoneToPc = hkdfExpand(prk, "edgelink3 udp phone->pc", 32),
+            confirmPc = hkdfExpand(prk, "edgelink3 confirm pc", 32),
+            confirmPhone = hkdfExpand(prk, "edgelink3 confirm phone", 32),
+            codePc = sixDigits(hkdfExpand(prk, "edgelink3 code pc", 8)),
+            codePhone = sixDigits(hkdfExpand(prk, "edgelink3 code phone", 8))
+        )
     }
 
-    fun x25519Public(secret: ByteArray): ByteArray {
-        val base = ByteArray(32)
-        base[0] = 9
-        return x25519(secret, base)
-    }
+    fun confirmMac(key: ByteArray, th: ByteArray, purpose: String): ByteArray = hmac(key, th, ascii(purpose))
 
-    private fun compareLex(a: ByteArray, b: ByteArray): Int {
-        for (i in 0 until 32) {
-            val ai = a[i].toInt() and 0xFF
-            val bi = b[i].toInt() and 0xFF
-            if (ai != bi) return ai - bi
-        }
-        return 0
-    }
+    fun verifyConfirmMac(key: ByteArray, th: ByteArray, purpose: String, tag: ByteArray): Boolean =
+        MessageDigest.isEqual(confirmMac(key, th, purpose), tag)
 
-    fun deriveSessionAndSas(sharedSecret: ByteArray, pubA: ByteArray, pubB: ByteArray): Pair<ByteArray, String> {
-        val (lo, hi) = if (compareLex(pubA, pubB) <= 0) pubA to pubB else pubB to pubA
-        val keyBuf = ByteArray(64)
-        for (i in 0 until 32) {
-            keyBuf[i] = (lo[i].toInt() xor sharedSecret[i].toInt()).toByte()
-            keyBuf[32 + i] = (hi[i].toInt() xor sharedSecret[i].toInt()).toByte()
-        }
-        chacha20Xor(sharedSecret, "EdgeLinkV2Ky".toByteArray(Charsets.US_ASCII), 1, keyBuf)
-        val sessionKey = keyBuf.copyOfRange(0, 32)
-
-        val sasBuf = ByteArray(16)
-        System.arraycopy(lo, 0, sasBuf, 0, 8)
-        System.arraycopy(hi, 0, sasBuf, 8, 8)
-        chacha20Xor(sessionKey, "EdgeLinkSAS6".toByteArray(Charsets.US_ASCII), 1, sasBuf)
-        val rawNum = ((sasBuf[0].toLong() and 0xFF) shl 24) or
-            ((sasBuf[1].toLong() and 0xFF) shl 16) or
-            ((sasBuf[2].toLong() and 0xFF) shl 8) or
-            (sasBuf[3].toLong() and 0xFF)
-        val sas = String.format("%06d", rawNum % 1_000_000L)
-        return sessionKey to sas
+    /** Constant-time comparison of a typed code (spaces ignored). */
+    fun codeMatches(expected: String, typed: String): Boolean {
+        val t = typed.filterNot { it.isWhitespace() }.toByteArray(Charsets.US_ASCII)
+        return MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), t)
     }
 
     // -----------------------------------------------------------------------
-    // Encrypted TCP Framing
+    // Plain handshake framing: [len:4][type:1][payload]
     // -----------------------------------------------------------------------
 
-    fun makeNonce(directionTag: Int, counter: Long): ByteArray {
-        val bb = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
-        bb.putInt(directionTag)
-        bb.putLong(counter)
-        return bb.array()
-    }
-
-    fun writeEncryptedTcpFrame(
-        out: DataOutputStream,
-        key: ByteArray,
-        directionTag: Int,
-        counter: Long,
-        msgType: Int,
-        payload: ByteArray
-    ) {
-        val plain = ByteArray(1 + payload.size)
-        plain[0] = msgType.toByte()
-        if (payload.isNotEmpty()) System.arraycopy(payload, 0, plain, 1, payload.size)
-        chacha20Xor(key, makeNonce(directionTag, counter), 1, plain)
-
-        val totalLen = 1 + 8 + plain.size
-        out.writeInt(totalLen)
-        out.writeByte(0xFF)
-        out.writeLong(counter)
-        out.write(plain)
+    fun writeHandshakeMsg(out: DataOutputStream, type: Int, payload: ByteArray) {
+        if (payload.size + 1 > MAX_HANDSHAKE_MSG) throw IOException("handshake message too large")
+        out.writeInt(payload.size + 1)
+        out.writeByte(type)
+        out.write(payload)
         out.flush()
     }
 
-    fun readEncryptedTcpFrame(
-        inp: DataInputStream,
-        key: ByteArray,
-        directionTag: Int
-    ): Pair<Int, ByteArray> {
-        val totalLen = inp.readInt()
-        if (totalLen < 1 || totalLen > 16 * 1024 * 1024) {
-            throw EOFException("Invalid frame length: $totalLen")
-        }
-        val marker = inp.readUnsignedByte()
-        if (marker != 0xFF) {
-            val payload = ByteArray(totalLen - 1)
-            if (payload.isNotEmpty()) inp.readFully(payload)
-            return marker to payload
-        }
-        val counter = inp.readLong()
-        val cipher = ByteArray(totalLen - 9)
-        inp.readFully(cipher)
-        chacha20Xor(key, makeNonce(directionTag, counter), 1, cipher)
-        val msgType = cipher[0].toInt() and 0xFF
-        val payload = cipher.copyOfRange(1, cipher.size)
-        return msgType to payload
+    fun readHandshakeMsg(inp: DataInputStream): Pair<Int, ByteArray> {
+        val len = inp.readInt()
+        if (len < 1 || len > MAX_HANDSHAKE_MSG) throw IOException("bad handshake length")
+        val type = inp.readUnsignedByte()
+        val payload = ByteArray(len - 1)
+        inp.readFully(payload)
+        return type to payload
     }
 
     // -----------------------------------------------------------------------
-    // Persistent Identity & Trusted Peers Store
+    // AES-256-GCM
     // -----------------------------------------------------------------------
 
-    data class Identity(
-        val deviceId: String,
-        val secret: ByteArray,
-        val pubkey: ByteArray,
-        val pubkeyHex: String
-    )
+    private val gcm = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
 
-    fun loadOrCreateIdentity(context: Context): Identity {
-        val prefs = context.getSharedPreferences("edgelink_vault", Context.MODE_PRIVATE)
-        var devId = prefs.getString("device_id", null)
-        if (devId.isNullOrBlank()) {
-            val aid = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
-            devId = if (aid.length >= 16) aid.substring(0, 16).lowercase()
-            else {
-                val rnd = ByteArray(8)
-                SecureRandom().nextBytes(rnd)
-                bytesToHex(rnd)
+    private fun seal(key: ByteArray, nonce: ByteArray, aad: ByteArray, plain: ByteArray, off: Int, len: Int): ByteArray {
+        val c = gcm.get()!!
+        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_LEN * 8, nonce))
+        c.updateAAD(aad)
+        return c.doFinal(plain, off, len)
+    }
+
+    private fun open(key: ByteArray, nonce: ByteArray, aad: ByteArray, ct: ByteArray, off: Int, len: Int): ByteArray? =
+        try {
+            val c = gcm.get()!!
+            c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_LEN * 8, nonce))
+            c.updateAAD(aad)
+            c.doFinal(ct, off, len)
+        } catch (_: Exception) {
+            null
+        }
+
+    private fun tcpNonce(dir: Int, ctr: Long): ByteArray =
+        ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).putInt(dir).putLong(ctr).array()
+
+    /** Frame: [len:4][ctr:8][GCM(type || payload) || tag], AAD = len || ctr. */
+    class TcpSealer(private val key: ByteArray, private val dir: Int) {
+        private var nextCtr = 0L
+
+        @Synchronized
+        fun writeFrame(out: DataOutputStream, type: Int, payload: ByteArray) {
+            val ctr = nextCtr++
+            val bodyLen = 8 + 1 + payload.size + TAG_LEN
+            if (bodyLen > MAX_SECURE_FRAME) throw IOException("frame too large")
+            val aad = ByteBuffer.allocate(12).putInt(bodyLen).putLong(ctr).array()
+            val plain = ByteArray(1 + payload.size)
+            plain[0] = type.toByte()
+            System.arraycopy(payload, 0, plain, 1, payload.size)
+            val ct = seal(key, tcpNonce(dir, ctr), aad, plain, 0, plain.size)
+            plain.fill(0)
+            out.write(aad)
+            out.write(ct)
+            out.flush()
+        }
+    }
+
+    class TcpOpener(private val key: ByteArray, private val dir: Int) {
+        private var nextCtr = 0L
+
+        /** Throws on tampering, replay, reordering or any non-encrypted frame. */
+        fun readFrame(inp: DataInputStream): Pair<Int, ByteArray> {
+            val aad = ByteArray(12)
+            inp.readFully(aad)
+            val bb = ByteBuffer.wrap(aad)
+            val bodyLen = bb.int
+            val ctr = bb.long
+            if (bodyLen < 8 + 1 + TAG_LEN || bodyLen > MAX_SECURE_FRAME) throw IOException("bad frame length")
+            if (ctr != nextCtr) throw IOException("unexpected frame counter (replay or reorder)")
+            val ct = ByteArray(bodyLen - 8)
+            inp.readFully(ct)
+            val plain = open(key, tcpNonce(dir, ctr), aad, ct, 0, ct.size)
+                ?: throw IOException("frame authentication failed")
+            nextCtr++
+            return (plain[0].toInt() and 0xFF) to plain.copyOfRange(1, plain.size)
+        }
+    }
+
+    private fun udpNonce(streamId: Int, seq: Int): ByteArray {
+        val n = ByteArray(12)
+        n[0] = 'E'.code.toByte(); n[1] = 'F'.code.toByte(); n[2] = 'U'.code.toByte()
+        n[3] = streamId.toByte()
+        ByteBuffer.wrap(n, 8, 4).putInt(seq)
+        return n
+    }
+
+    class UdpHeader(val streamId: Int, val flags: Int, val seq: Int, val ptsUs: Long)
+
+    /** Datagram: header(16, FLAG_ENCRYPTED, used as AAD) || GCM(payload) || tag. Thread-safe. */
+    class UdpSealer(private val key: ByteArray) {
+        private val seqs = AtomicIntegerArray(16)
+
+        fun seal(streamId: Int, flags: Int, ptsUs: Long, payload: ByteArray, off: Int = 0, len: Int = payload.size): ByteArray? {
+            val seq = seqs.incrementAndGet(streamId and 0x0F)
+            if (seq == -1) return null // would wrap: reconnect for new keys
+            val hdr = ByteBuffer.allocate(UDP_HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
+                .putShort(UDP_MAGIC.toShort())
+                .put(streamId.toByte())
+                .put((flags or FLAG_ENCRYPTED).toByte())
+                .putInt(seq)
+                .putLong(ptsUs)
+                .array()
+            val ct = seal(key, udpNonce(streamId, seq), hdr, payload, off, len)
+            return hdr + ct
+        }
+    }
+
+    class UdpOpener(private val key: ByteArray) {
+        private val max = LongArray(16)
+        private val bitmap = LongArray(16)
+
+        @Synchronized
+        fun open(pkt: ByteArray, len: Int): Pair<UdpHeader, ByteArray>? {
+            if (len < UDP_HEADER_LEN + TAG_LEN) return null
+            val bb = ByteBuffer.wrap(pkt, 0, UDP_HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
+            if ((bb.short.toInt() and 0xFFFF) != UDP_MAGIC) return null
+            val streamId = bb.get().toInt() and 0xFF
+            val flags = bb.get().toInt() and 0xFF
+            val seq = bb.int
+            val pts = bb.long
+            if (streamId > 0x0F || (flags and FLAG_ENCRYPTED) == 0) return null
+            val s = seq.toLong() and 0xFFFFFFFFL
+            if (!replayOk(streamId, s)) return null
+            val plain = open(key, udpNonce(streamId, seq), pkt.copyOfRange(0, UDP_HEADER_LEN), pkt, UDP_HEADER_LEN, len - UDP_HEADER_LEN)
+                ?: return null
+            replayCommit(streamId, s)
+            return UdpHeader(streamId, flags, seq, pts) to plain
+        }
+
+        private fun replayOk(i: Int, s: Long): Boolean {
+            if (s == 0L) return false
+            if (s > max[i]) return true
+            val back = max[i] - s
+            return back < 64 && ((bitmap[i] ushr back.toInt()) and 1L) == 0L
+        }
+
+        private fun replayCommit(i: Int, s: Long) {
+            if (s > max[i]) {
+                val shift = s - max[i]
+                bitmap[i] = if (shift >= 64) 1L else (bitmap[i] shl shift.toInt()) or 1L
+                max[i] = s
+            } else {
+                bitmap[i] = bitmap[i] or (1L shl (max[i] - s).toInt())
             }
-            prefs.edit().putString("device_id", devId).apply()
         }
-        var secHex = prefs.getString("local_secret_hex", null)
-        var sec = secHex?.let { hexToBytes(it) }?.takeIf { it.size == 32 }
-        if (sec == null) {
-            sec = ByteArray(32)
-            SecureRandom().nextBytes(sec)
-            secHex = bytesToHex(sec)
-            prefs.edit().putString("local_secret_hex", secHex).apply()
-        }
-        val pub = x25519Public(sec)
-        return Identity(devId, sec, pub, bytesToHex(pub))
     }
 
-    fun getTrustedKey(context: Context, pcId: String): ByteArray? {
-        val prefs = context.getSharedPreferences("edgelink_vault", Context.MODE_PRIVATE)
-        val hex = prefs.getString("peer_key_$pcId", null) ?: return null
-        return hexToBytes(hex)?.takeIf { it.size == 32 }
+    // -----------------------------------------------------------------------
+    // Identity (wrapped by Android Keystore) & trusted PCs
+    // -----------------------------------------------------------------------
+
+    class Identity(val secret: ByteArray, val pubkey: ByteArray) {
+        val pubkeyHex: String = bytesToHex(pubkey)
+        val deviceId: String = deviceIdFromPub(pubkey)
+        val fingerprint: String = fingerprint(pubkey)
     }
 
-    fun saveTrustedKey(context: Context, pcId: String, key: ByteArray) {
-        val prefs = context.getSharedPreferences("edgelink_vault", Context.MODE_PRIVATE)
-        prefs.edit().putString("peer_key_$pcId", bytesToHex(key)).apply()
+    data class TrustedPc(val deviceId: String, val name: String, val staticPubHex: String, val pairedAtMs: Long)
+
+    private const val PREFS = "edgelink_vault_v3"
+    private const val WRAP_ALIAS = "edgelink_identity_wrap_v3"
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun wrapKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(WRAP_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(WRAP_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
     }
+
+    @Synchronized
+    fun loadOrCreateIdentity(ctx: Context): Identity {
+        val p = prefs(ctx)
+        // Drop v2 material (predictable keys, shared-key trust) from older versions.
+        ctx.getSharedPreferences("edgelink_vault", Context.MODE_PRIVATE).edit().clear().apply()
+
+        p.getString("identity_wrapped", null)?.let { stored ->
+            try {
+                val blob = Base64.decode(stored, Base64.NO_WRAP)
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.DECRYPT_MODE, wrapKey(), GCMParameterSpec(128, blob, 0, 12))
+                val secret = c.doFinal(blob, 12, blob.size - 12)
+                if (secret.size == 32) return Identity(secret, x25519Public(secret))
+            } catch (_: Exception) {
+                // Keystore key lost (e.g. restored to a new device): fall through and re-pair.
+            }
+        }
+        val secret = randomBytes(32)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, wrapKey())
+        val blob = c.iv + c.doFinal(secret)
+        p.edit()
+            .putString("identity_wrapped", Base64.encodeToString(blob, Base64.NO_WRAP))
+            .remove("trusted_pcs")
+            .apply()
+        return Identity(secret, x25519Public(secret))
+    }
+
+    @Synchronized
+    fun trustedPcs(ctx: Context): List<TrustedPc> {
+        val arr = try { JSONArray(prefs(ctx).getString("trusted_pcs", "[]")) } catch (_: Exception) { JSONArray() }
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            TrustedPc(o.optString("device_id"), o.optString("name"), o.optString("static_pub"), o.optLong("paired_at"))
+        }
+    }
+
+    fun isTrusted(ctx: Context, pcStaticPub: ByteArray): Boolean {
+        val hex = bytesToHex(pcStaticPub)
+        return trustedPcs(ctx).any { it.staticPubHex == hex }
+    }
+
+    @Synchronized
+    fun addTrusted(ctx: Context, name: String, pcStaticPub: ByteArray) {
+        val id = deviceIdFromPub(pcStaticPub)
+        val list = trustedPcs(ctx).filter { it.deviceId != id } +
+            TrustedPc(id, name.take(64), bytesToHex(pcStaticPub), System.currentTimeMillis())
+        saveTrusted(ctx, list)
+    }
+
+    @Synchronized
+    fun forgetTrusted(ctx: Context, deviceId: String) {
+        saveTrusted(ctx, trustedPcs(ctx).filter { it.deviceId != deviceId })
+    }
+
+    private fun saveTrusted(ctx: Context, list: List<TrustedPc>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().put("device_id", it.deviceId).put("name", it.name)
+                .put("static_pub", it.staticPubHex).put("paired_at", it.pairedAtMs))
+        }
+        prefs(ctx).edit().putString("trusted_pcs", arr.toString()).apply()
+    }
+
+    @Suppress("unused")
+    private fun eof(): Nothing = throw EOFException()
 }

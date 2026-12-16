@@ -7,6 +7,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 
@@ -57,7 +58,8 @@ public final class EdgeFlowAgent {
         final AudioStreamer audioStreamer = new AudioStreamer(audioPort);
         audioStreamer.start();
 
-        try (ServerSocket server = new ServerSocket(controlPort)) {
+        // Loopback only: the PC reaches this through "adb forward"; the LAN never can.
+        try (ServerSocket server = new ServerSocket(controlPort, 4, InetAddress.getLoopbackAddress())) {
             server.setReuseAddress(true);
             System.out.println("[EdgeFlowAgent] Control server listening on port " + controlPort);
 

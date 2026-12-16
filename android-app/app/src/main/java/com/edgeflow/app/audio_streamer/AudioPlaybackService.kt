@@ -16,7 +16,7 @@ import android.util.Log
 import com.edgeflow.app.ui.MainActivity
 
 /**
- * Foreground mediaPlayback service that keeps UDP :27202 PC->Phone audio alive
+ * Foreground mediaPlayback service that keeps PC->Phone audio playback alive
  * when EdgeFlow is backgrounded and the phone screen is turned off.
  * Holds PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY to prevent Doze/Wi-Fi sleep.
  */
@@ -94,7 +94,7 @@ class AudioPlaybackService : Service() {
             Log.w("EdgeFlowAudio", "WifiLock acquire failed: ${e.message}")
         }
 
-        player = AudioSpeakerPlayer(27202).also { it.start() }
+        player = AudioSpeakerPlayer().also { it.start() }
         activeInstance = this
         running = true
         Log.i("EdgeFlowAudio", "AudioPlaybackService started (screen-off ready)")

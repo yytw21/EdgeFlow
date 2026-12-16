@@ -9,26 +9,26 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
-import java.io.DataInputStream
 import java.io.OutputStream
-import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 
-class FileDropServer(
+/**
+ * Receives PC -> phone drag-and-drop files. Frames arrive only through the authenticated,
+ * encrypted EdgeLink session (no listening socket of its own). One instance per session:
+ * [abortAll] removes half-written gallery entries when the session ends.
+ */
+class FileDropReceiver(
     private val context: Context,
-    private val port: Int = 27201,
-    private val onCamCtrl: (String) -> Unit,
     private val onStatus: (String) -> Unit
 ) {
     companion object {
         private const val TAG = "EdgeFlowDrop"
-        private const val TCP_CAM_CTRL = 0x20
         private const val TCP_DRAG_FILE_START = 0x30
         private const val TCP_DRAG_FILE_CHUNK = 0x31
         private const val TCP_DRAG_FILE_COMMIT_DROP = 0x32
         private const val TCP_DRAG_FILE_ABORT = 0x33
-        private const val TCP_NOTIFICATION = 0x50
-        private const val TCP_CLIPBOARD_SYNC = 0x51
+        private const val MAX_PENDING = 4
+        private const val MAX_FILE_BYTES = 8L * 1024 * 1024 * 1024
 
         private val PUBLISH_PACKAGES = setOf(
             "com.ss.android.ugc.aweme",   // 抖音
@@ -39,66 +39,49 @@ class FileDropServer(
         )
     }
 
-    private data class PendingDrop(
+    private class PendingDrop(
         val uri: Uri,
         val mime: String,
         val fileName: String,
-        val stream: OutputStream
+        val stream: OutputStream,
+        val declaredSize: Long,
+        var written: Long = 0
     )
 
     private val pending = ConcurrentHashMap<Int, PendingDrop>()
-    @Volatile
-    private var running = false
-    private var serverSocket: ServerSocket? = null
 
-    fun start() {
-        if (running) return
-        running = true
-        Thread({
-            try {
-                val ss = ServerSocket(port).apply { reuseAddress = true }
-                serverSocket = ss
-                onStatus("TCP 控制/拖拽直投服务监听 :$port")
-                while (running) {
-                    val sock = ss.accept()
-                    sock.tcpNoDelay = true
-                    Thread { handleConn(sock) }.start()
-                }
-            } catch (t: Throwable) {
-                if (running) Log.e(TAG, "Server error", t)
+    fun handleFrame(type: Int, payload: ByteArray) {
+        try {
+            when (type) {
+                TCP_DRAG_FILE_START -> handleStart(payload)
+                TCP_DRAG_FILE_CHUNK -> handleChunk(payload)
+                TCP_DRAG_FILE_COMMIT_DROP -> handleCommit(payload)
+                TCP_DRAG_FILE_ABORT -> handleAbort(payload)
             }
-        }, "EdgeFlow-DropServer").start()
-    }
-
-    fun stop() {
-        running = false
-        try { serverSocket?.close() } catch (_: Throwable) {}
-    }
-
-    private fun handleConn(sock: java.net.Socket) {
-        sock.use { s ->
-            val inp = DataInputStream(s.getInputStream())
-            try {
-                while (running) {
-                    val totalLen = inp.readInt()
-                    if (totalLen <= 0 || totalLen > 16 * 1024 * 1024) break
-                    val msgType = inp.readUnsignedByte()
-                    val payload = ByteArray(totalLen - 1)
-                    if (payload.isNotEmpty()) inp.readFully(payload)
-
-                    when (msgType) {
-                        TCP_CAM_CTRL -> onCamCtrl(String(payload, Charsets.UTF_8))
-                        TCP_DRAG_FILE_START -> handleStart(payload)
-                        TCP_DRAG_FILE_CHUNK -> handleChunk(payload)
-                        TCP_DRAG_FILE_COMMIT_DROP -> handleCommit(payload)
-                        TCP_DRAG_FILE_ABORT -> handleAbort(payload)
-                        TCP_NOTIFICATION -> handleNotification(String(payload, Charsets.UTF_8))
-                        TCP_CLIPBOARD_SYNC -> handleClipboard(String(payload, Charsets.UTF_8))
-                    }
-                }
-            } catch (_: Throwable) {
-            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "drop frame failed: ${t.message}")
         }
+    }
+
+    /** Drops every unfinished transfer (session closed or failed). */
+    fun abortAll() {
+        for (id in pending.keys.toList()) {
+            val d = pending.remove(id) ?: continue
+            discard(d)
+        }
+    }
+
+    private fun discard(d: PendingDrop) {
+        try { d.stream.close() } catch (_: Throwable) {}
+        try { context.contentResolver.delete(d.uri, null, null) } catch (_: Throwable) {}
+    }
+
+    private fun sanitizeName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+            .filter { it.code >= 0x20 && it !in "<>:\"|?*" }
+            .trim().trimStart('.')
+            .take(120)
+        return base.ifEmpty { "EdgeFlow_${System.currentTimeMillis()}" }
     }
 
     private fun handleStart(payload: ByteArray) {
@@ -109,8 +92,11 @@ class FileDropServer(
         val nameBytes = ByteArray(nameLen).also { bb.get(it) }
         val mimeLen = bb.short.toInt() and 0xFFFF
         val mimeBytes = ByteArray(mimeLen).also { bb.get(it) }
-        val fileName = String(nameBytes, Charsets.UTF_8)
-        val mime = String(mimeBytes, Charsets.UTF_8)
+        val fileName = sanitizeName(String(nameBytes, Charsets.UTF_8))
+        val mime = String(mimeBytes, Charsets.UTF_8).lowercase()
+        if (!(mime.startsWith("image/") || mime.startsWith("video/")) || mime.length > 64) return
+        if (_size < 0 || _size > MAX_FILE_BYTES) return
+        if (pending.size >= MAX_PENDING || pending.containsKey(fileId)) return
 
         val collection = if (mime.startsWith("video/")) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -126,8 +112,11 @@ class FileDropServer(
             }
         }
         val uri = context.contentResolver.insert(collection, values) ?: return
-        val os = context.contentResolver.openOutputStream(uri) ?: return
-        pending[fileId] = PendingDrop(uri, mime, fileName, os)
+        val os = context.contentResolver.openOutputStream(uri) ?: run {
+            context.contentResolver.delete(uri, null, null)
+            return
+        }
+        pending[fileId] = PendingDrop(uri, mime, fileName, os, _size)
         onStatus("预传中 (IS_PENDING=1): $fileName")
     }
 
@@ -137,13 +126,26 @@ class FileDropServer(
         val fileId = bb.int
         val _offset = bb.long
         val drop = pending[fileId] ?: return
-        drop.stream.write(payload, 12, payload.size - 12)
+        val n = payload.size - 12
+        if (drop.written + n > drop.declaredSize) {
+            pending.remove(fileId)
+            discard(drop)
+            onStatus("传输数据超出声明大小，已丢弃: ${drop.fileName}")
+            return
+        }
+        drop.stream.write(payload, 12, n)
+        drop.written += n
     }
 
     private fun handleCommit(payload: ByteArray) {
         if (payload.size < 4) return
         val fileId = java.nio.ByteBuffer.wrap(payload).int
         val drop = pending.remove(fileId) ?: return
+        if (drop.written != drop.declaredSize) {
+            discard(drop)
+            onStatus("传输不完整，已丢弃: ${drop.fileName}")
+            return
+        }
         try {
             drop.stream.flush()
             drop.stream.close()
@@ -180,40 +182,8 @@ class FileDropServer(
         if (payload.size < 4) return
         val fileId = java.nio.ByteBuffer.wrap(payload).int
         val drop = pending.remove(fileId) ?: return
-        try { drop.stream.close() } catch (_: Throwable) {}
-        context.contentResolver.delete(drop.uri, null, null)
+        discard(drop)
         onStatus("已取消并清理临时文件: ${drop.fileName}")
-    }
-
-    private fun handleNotification(raw: String) {
-        val parts = raw.split("|", limit = 2)
-        val title = parts.getOrElse(0) { "EdgeFlow" }
-        val body = parts.getOrElse(1) { raw }
-        onStatus("收到电脑通知: $title - $body")
-        try {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            val chId = "edgeflow_sync"
-            if (Build.VERSION.SDK_INT >= 26) {
-                nm.createNotificationChannel(android.app.NotificationChannel(chId, "EdgeFlow 通知互通", android.app.NotificationManager.IMPORTANCE_HIGH))
-            }
-            val nb = if (Build.VERSION.SDK_INT >= 26) {
-                android.app.Notification.Builder(context, chId)
-            } else {
-                @Suppress("DEPRECATION")
-                android.app.Notification.Builder(context)
-            }
-            nm.notify((System.currentTimeMillis() % 10000).toInt(), nb.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title).setContentText(body).build())
-        } catch (_: Throwable) {}
-    }
-
-    private fun handleClipboard(text: String) {
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            try {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("EdgeFlow", text))
-                onStatus("已同步电脑剪贴板: ${text.take(24)}")
-            } catch (_: Throwable) {}
-        }
     }
 
     private fun detectForegroundSocialApp(): String? {
