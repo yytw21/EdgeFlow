@@ -96,7 +96,7 @@ AAD   = len || ctr                    (the first 12 bytes)
 | `0x21` | PLI | PC→phone |
 | `0x30` | DRAG_FILE_START (`id:u32 size:u64 name_len:u16 name mime_len:u16 mime`) | PC→phone |
 | `0x31` | DRAG_FILE_CHUNK (`id:u32 offset:u64 data`) | PC→phone |
-| `0x32` | DRAG_FILE_COMMIT_DROP (`id:u32 x:u32 y:u32`) | PC→phone |
+| `0x32` | DRAG_FILE_COMMIT_DROP (`id:u32 x:u16 y:u16`) | PC→phone |
 | `0x33` | DRAG_FILE_ABORT (`id:u32`) | PC→phone |
 | `0x40` / `0x41` | PING / PONG | both |
 | `0x50` | NOTIFICATION (`title\|body`) | both |
