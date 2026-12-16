@@ -17,6 +17,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import android.Manifest
+import android.content.pm.PackageManager
+import com.edgeflow.app.pairing.AcousticCodeListener
 import com.edgeflow.app.transport.EdgeFlowConnectionService
 import com.edgeflow.app.transport.EdgeFlowConnectionService.PairState
 
@@ -34,6 +37,8 @@ class PairingActivity : AppCompatActivity() {
     private lateinit var confirmBtn: Button
     private lateinit var rejectBtn: Button
     private var closing = false
+    private var listener: AcousticCodeListener? = null
+    private lateinit var acousticLine: TextView
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -117,6 +122,9 @@ class PairingActivity : AppCompatActivity() {
         }
         root.addView(input)
 
+        acousticLine = text("", 12f, "#38BDF8", top = 6)
+        root.addView(acousticLine)
+
         status = text("", 13f, "#FBBF24", top = 10)
         root.addView(status)
 
@@ -152,6 +160,40 @@ class PairingActivity : AppCompatActivity() {
             }
         })
         ui.post(tick)
+        startAcoustic()
+    }
+
+    /** Near-ultrasonic code from the PC speakers: fills the box; the user still has to confirm. */
+    private fun startAcoustic() {
+        val l = AcousticCodeListener(this) { code ->
+            ui.post {
+                val p = pairing ?: return@post
+                if (p.state != PairState.WAITING_USER || closing) return@post
+                if (input.text.toString() != code) {
+                    input.setText(code)
+                    input.setSelection(code.length)
+                }
+                acousticLine.text = "✅ 已通过声波收到电脑验证码。请核对上方设备信息，确认无误后点击「确认设备」"
+                stopAcoustic()
+            }
+        }
+        listener = l
+        if (!l.hasPermission()) {
+            acousticLine.text = "授予麦克风权限后，可自动接收电脑播放的声波验证码"
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 41)
+            return
+        }
+        acousticLine.text = if (l.start()) "🎧 正在聆听电脑扬声器的声波验证码，也可以手动输入" else "麦克风不可用，请手动输入"
+    }
+
+    private fun stopAcoustic() {
+        listener?.stop()
+        listener = null
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 41 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startAcoustic()
     }
 
     private fun onConfirm() {
@@ -201,6 +243,7 @@ class PairingActivity : AppCompatActivity() {
     private fun closeWith(msg: String, color: String) {
         if (closing) return
         closing = true
+        stopAcoustic()
         status.setTextColor(Color.parseColor(color))
         status.text = msg
         confirmBtn.isEnabled = false
@@ -210,6 +253,7 @@ class PairingActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopAcoustic()
         ui.removeCallbacksAndMessages(null)
         super.onDestroy()
     }

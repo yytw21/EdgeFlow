@@ -1,3 +1,4 @@
+pub mod acoustic;
 pub mod adpcm;
 pub mod secure;
 pub mod trust;

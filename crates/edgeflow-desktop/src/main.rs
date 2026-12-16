@@ -3,6 +3,7 @@
 
 mod cam_preview;
 mod config;
+mod acoustic_tx;
 mod edgelink_pc;
 mod pair_dialog;
 mod qr;
@@ -261,6 +262,8 @@ struct AppState {
     pc_audio_pkts: Arc<AtomicU64>,
     /// Force the two-sided code prompt on every connection, even for trusted phones.
     always_verify: bool,
+    /// Play the PC pairing code as near-ultrasound so the phone can fill it in by itself.
+    acoustic_pairing: bool,
     left_selected: bool,  // default true (left device selected by default)
     right_selected: bool, // can be toggled independently for multi-device selection
     notifications: Vec<String>,
@@ -327,6 +330,7 @@ fn persist_config(g: &AppState) {
         phone_to_pc_audio: g.phone_to_pc_audio.load(Ordering::Acquire),
         pc_to_phone_audio: g.pc_to_phone_audio.load(Ordering::Acquire),
         always_verify: g.always_verify,
+        acoustic_pairing: g.acoustic_pairing,
     }
     .save();
 }
@@ -500,8 +504,9 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
     let (tab, active, edge_on, cs_on, ph2pc, pc2ph, toast, l_ok, l_name, l_rtt, r_ok, r_name, r_rtt, pc_w, pc_h, notifs, l_sel, r_sel, l_tier, r_tier, local_fp, qr_overlay, has_pocketfs, hx, hy) = {
         let g = app_arc.lock().unwrap_or_else(PoisonError::into_inner);
         let c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
-        let l_conn = c.topology.left_phone.connected || g.left_session.as_ref().map(|s| s.alive.load(Ordering::Acquire)).unwrap_or(false);
-        let r_conn = c.topology.right_phone.connected || g.right_session.as_ref().map(|s| s.alive.load(Ordering::Acquire)).unwrap_or(false);
+        // The encrypted session is the single source of truth for "online".
+        let l_conn = g.left_session.as_ref().is_some_and(|s| s.is_alive());
+        let r_conn = g.right_session.as_ref().is_some_and(|s| s.is_alive());
         (
             g.tab, c.topology.active, c.enabled, g.center_stage_on, g.phone_to_pc_audio.load(Ordering::Acquire),
             g.pc_to_phone_audio.load(Ordering::Acquire), g.toast.clone(),
@@ -1204,11 +1209,11 @@ fn build_state_json() -> String {
     let primary = if g.left_selected && g.right_selected { "both" } else if g.right_selected { "right" } else { "left" };
     let notifs_json: Vec<String> = g.notifications.iter().map(|n| format!("\"{}\"", json_escape(n))).collect();
     format!(
-        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"fingerprint\":\"{}\",\"notifs\":[{}]}}",
-        c.topology.left_phone.connected,
+        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"notifs\":[{}]}}",
+        g.left_session.as_ref().is_some_and(|s| s.is_alive()),
         json_escape(&g.left_name),
         g.left_rtt_ms,
-        c.topology.right_phone.connected,
+        g.right_session.as_ref().is_some_and(|s| s.is_alive()),
         json_escape(&g.right_name),
         g.right_rtt_ms,
         c.topology.pc_rect.width,
@@ -1225,6 +1230,7 @@ fn build_state_json() -> String {
         g.cam_rot,
         json_escape(&g.toast),
         g.always_verify,
+        g.acoustic_pairing,
         json_escape(&edgelink_pc::local_fingerprint()),
         notifs_json.join(","),
     )
@@ -1301,6 +1307,10 @@ fn handle_web_action(cmd: &str) -> String {
             let on = { let mut g = lock(a); g.always_verify = !g.always_verify; persist_config(&g); g.always_verify };
             set_toast(if on { "已开启：每次连接都需双端输入验证码" } else { "已关闭：受信任设备自动重连" });
         }
+        "toggle_acoustic_pairing" => {
+            let on = { let mut g = lock(a); g.acoustic_pairing = !g.acoustic_pairing; persist_config(&g); g.acoustic_pairing };
+            set_toast(if on { "已开启声波配对：配对时扬声器播放近超声验证码" } else { "已关闭声波配对" });
+        }
         "forget_left" | "forget_right" => {
             let id = { let g = lock(a); if cmd == "forget_left" { g.left_serial.clone() } else { g.right_serial.clone() } };
             if !id.is_empty() && edgelink_pc::forget_device(&id) {
@@ -1360,6 +1370,7 @@ fn main() {
         phone_to_pc_audio: Arc::new(AtomicBool::new(saved_cfg.phone_to_pc_audio)),
         pc_to_phone_audio, pc_audio_sinks, pc_audio_pkts,
         always_verify: saved_cfg.always_verify,
+        acoustic_pairing: saved_cfg.acoustic_pairing,
         left_selected: saved_cfg.left_selected, right_selected: saved_cfg.right_selected,
         notifications: Vec::new(),
         toast: "正在自动发现并连接设备...".to_string(), active_drag: None,

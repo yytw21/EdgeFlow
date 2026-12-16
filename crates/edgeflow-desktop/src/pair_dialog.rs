@@ -125,6 +125,8 @@ struct DlgState {
     started: Instant,
     close_at: Option<Instant>,
     last_peer: u8,
+    /// Near-ultrasonic playback of the PC code (stopped when the dialog closes).
+    sound: Option<u64>,
 }
 
 fn set_text(h: Hwnd, s: &str) {
@@ -171,7 +173,7 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
 
     let dpi = GetDpiForSystem().max(96) as i32;
     let s = |v: i32| v * dpi / 96;
-    let (w, h) = (s(440), s(470));
+    let (w, h) = (s(440), s(494));
     let x = (GetSystemMetrics(0) - w) / 2;
     let y = (GetSystemMetrics(1) - h) / 2;
     let title = to_wide("EdgeFlow · 新设备请求连接");
@@ -217,16 +219,24 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
     child("STATIC", &details, 0, 20, 40, 400, 110, 0, font);
     child("STATIC", "① 请在手机上输入本机验证码：", 0, 20, 158, 400, 22, 0, font_bold);
     child("STATIC", &group_code(&pending.local_code), SS_CENTER, 20, 182, 400, 52, 0, font_code);
-    child("STATIC", "② 请输入手机上显示的 6 位验证码：", 0, 20, 244, 400, 22, 0, font_bold);
-    let h_edit = child("EDIT", "", WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER, 120, 270, 200, 40, ID_EDIT, font_input);
+    let acoustic = crate::APP.get().map(|a| crate::lock(a).acoustic_pairing).unwrap_or(true);
+    let sound = if acoustic { crate::acoustic_tx::start(&pending.local_code) } else { None };
+    let sound_hint = if sound.is_some() {
+        "🔊 正在用近超声波播放此码，手机靠近电脑即可自动填入"
+    } else {
+        "（声波配对未开启或无可用扬声器，请手动输入）"
+    };
+    child("STATIC", sound_hint, SS_CENTER, 20, 236, 400, 22, 0, font);
+    child("STATIC", "② 请输入手机上显示的 6 位验证码：", 0, 20, 266, 400, 22, 0, font_bold);
+    let h_edit = child("EDIT", "", WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER, 120, 292, 200, 40, ID_EDIT, font_input);
     SendMessageW(h_edit, EM_LIMITTEXT, 6, 0);
     let h_status = child(
         "STATIC",
         "两端都输入正确验证码并确认后才会建立连接。",
-        SS_CENTER, 20, 320, 400, 44, 0, font,
+        SS_CENTER, 20, 342, 400, 44, 0, font,
     );
-    let h_ok = child("BUTTON", "确认设备", WS_TABSTOP | BS_DEFPUSHBUTTON, 60, 372, 150, 40, ID_OK, font_bold);
-    let h_reject = child("BUTTON", "拒绝", WS_TABSTOP, 230, 372, 150, 40, ID_REJECT, font);
+    let h_ok = child("BUTTON", "确认设备", WS_TABSTOP | BS_DEFPUSHBUTTON, 60, 394, 150, 40, ID_OK, font_bold);
+    let h_reject = child("BUTTON", "拒绝", WS_TABSTOP, 230, 394, 150, 40, ID_REJECT, font);
 
     let state = Box::new(DlgState {
         peer_state: pending.peer_state.clone(),
@@ -240,6 +250,7 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
         started: Instant::now(),
         close_at: None,
         last_peer: 0,
+        sound,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     SetTimer(hwnd, 1, 300, null_mut());
@@ -425,6 +436,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut DlgState;
             if !p.is_null() {
                 let st = Box::from_raw(p);
+                if let Some(t) = st.sound {
+                    crate::acoustic_tx::stop(t);
+                }
                 if let Some(pp) = st.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     pp.reject();
                 }

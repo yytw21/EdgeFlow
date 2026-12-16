@@ -389,6 +389,10 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <span>每次连接都要求双端输入验证码（更安全，但重连时需要再次输入）</span>
         <div class="switch" id="swAlwaysVerify"></div>
       </div>
+      <div class="pill-card" onclick="act('toggle_acoustic_pairing')">
+        <span>声波配对：配对时扬声器播放近超声验证码，手机自动填入（仍需双方点击确认）</span>
+        <div class="switch" id="swAcoustic"></div>
+      </div>
       <div class="row">
         <button class="btn" onclick="if (confirm('移除左侧设备的信任？下次连接需要重新双端验证。')) act('forget_left')">移除左侧设备信任</button>
         <button class="btn" onclick="if (confirm('移除右侧设备的信任？下次连接需要重新双端验证。')) act('forget_right')">移除右侧设备信任</button>
@@ -444,6 +448,7 @@ async function poll() {
     document.getElementById('swPc2Ph').classList.toggle('on', s.pc2ph);
     document.getElementById('toast').textContent = s.toast;
     document.getElementById('swAlwaysVerify').classList.toggle('on', !!s.always_verify);
+    document.getElementById('swAcoustic').classList.toggle('on', !!s.acoustic_pairing);
     document.getElementById('fpLine').textContent = '本机密钥指纹：' + (s.fingerprint || '-');
 
     const stage = document.getElementById('camStage');

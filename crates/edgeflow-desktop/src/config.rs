@@ -15,6 +15,8 @@ pub struct EdgeFlowConfig {
     pub pc_to_phone_audio: bool,
     /// Ask for the two-sided one-time codes on every connection, not only the first pairing.
     pub always_verify: bool,
+    /// Play the pairing code as near-ultrasound (phone fills it in automatically).
+    pub acoustic_pairing: bool,
 }
 
 impl Default for EdgeFlowConfig {
@@ -27,6 +29,7 @@ impl Default for EdgeFlowConfig {
             phone_to_pc_audio: true,
             pc_to_phone_audio: false,
             always_verify: false,
+            acoustic_pairing: true,
         }
     }
 }
@@ -58,6 +61,7 @@ impl EdgeFlowConfig {
         if let Some(v) = map.get("phone_to_pc_audio") { cfg.phone_to_pc_audio = v == "true"; }
         if let Some(v) = map.get("pc_to_phone_audio") { cfg.pc_to_phone_audio = v == "true"; }
         if let Some(v) = map.get("always_verify") { cfg.always_verify = v == "true"; }
+        if let Some(v) = map.get("acoustic_pairing") { cfg.acoustic_pairing = v == "true"; }
         if !cfg.left_selected && !cfg.right_selected {
             cfg.left_selected = true;
         }
@@ -70,7 +74,7 @@ impl EdgeFlowConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "left_serial={}\nright_serial={}\nleft_selected={}\nright_selected={}\nphone_to_pc_audio={}\npc_to_phone_audio={}\nalways_verify={}\n",
+            "left_serial={}\nright_serial={}\nleft_selected={}\nright_selected={}\nphone_to_pc_audio={}\npc_to_phone_audio={}\nalways_verify={}\nacoustic_pairing={}\n",
             self.left_serial,
             self.right_serial,
             self.left_selected,
@@ -78,6 +82,7 @@ impl EdgeFlowConfig {
             self.phone_to_pc_audio,
             self.pc_to_phone_audio,
             self.always_verify,
+            self.acoustic_pairing,
         );
         let _ = fs::write(path, body);
     }

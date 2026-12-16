@@ -324,6 +324,36 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
 
     configure_slot_forward_hid(slot, ip, &info.hid_tier, info.width, info.height, tx.clone(), alive.clone());
 
+    // 0. Teardown: once the session dies, clear everything that still says "connected" for this
+    //    slot (edge topology, forward-HID connection, session handle) unless a newer session has
+    //    already taken the slot over.
+    {
+        let alive = alive.clone();
+        let hook_ctx = hook_ctx.clone();
+        let name = info.name.clone();
+        thread::spawn(move || {
+            while alive.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            let Some(a) = APP.get() else { return };
+            let still_ours = {
+                let mut g = lock(a);
+                let slot_ref = if slot == 0 { &mut g.left_session } else { &mut g.right_session };
+                let ours = slot_ref.as_ref().is_some_and(|s| Arc::ptr_eq(&s.alive, &alive));
+                if ours {
+                    *slot_ref = None;
+                    refresh_primary_audio_target(&g);
+                }
+                ours
+            };
+            if still_ours {
+                release_cursor_if_on(&hook_ctx, target);
+                set_slot_conn(slot, PhoneDisplay::default(), None);
+                set_toast(&format!("{name} 已断开，等待自动重连"));
+            }
+        });
+    }
+
     // 1. Writer: exits as soon as the session dies (no thread leak on disconnect).
     {
         let alive = alive.clone();
