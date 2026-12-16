@@ -105,6 +105,8 @@ class EdgeFlowConnectionService : Service() {
         const val TCP_VIDEO_JPEG = 0x54
         const val TCP_CAM_ROTATE = 0x55
         const val TCP_KEY_IME_STATE = 0x56
+        /** Reverse HID with the phone's send time: `[pts_us u64][HID payload]` (latency stats on the PC). */
+        const val TCP_HID_REVERSE_TS = 0x57
         const val TCP_L1_HID_INPUT = 0x60
         const val TCP_TIER_UPDATE = 0x61
         const val TCP_ADB_PORT_REPORT = 0x62
@@ -170,6 +172,9 @@ class EdgeFlowConnectionService : Service() {
                 false
             }
         }
+
+        /** Monotonic µs clock shared by HID timestamps and PONG clock-sync replies. */
+        fun nowUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000L
 
         fun isTcpConnected(): Boolean = instance?.active?.alive == true
 
@@ -682,7 +687,9 @@ class EdgeFlowConnectionService : Service() {
                     if (item.first < 0) break
                     if (coalesceMoves && isMove(item)) {
                         // Merge queued relative moves so a congested link never builds a backlog.
+                        // The merged event keeps the OLDEST timestamp: latency stats stay honest.
                         val bb = ByteBuffer.wrap(item.second).order(ByteOrder.BIG_ENDIAN)
+                        val pts = bb.long
                         bb.get()
                         var dx = bb.float
                         var dy = bb.float
@@ -690,6 +697,7 @@ class EdgeFlowConnectionService : Service() {
                             val next = q.poll() ?: break
                             if (isMove(next)) {
                                 val nb = ByteBuffer.wrap(next.second).order(ByteOrder.BIG_ENDIAN)
+                                nb.long
                                 nb.get()
                                 dx += nb.float
                                 dy += nb.float
@@ -698,8 +706,11 @@ class EdgeFlowConnectionService : Service() {
                                 break
                             }
                         }
-                        item = TCP_HID_REVERSE to ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN)
-                            .put(0x01.toByte()).putFloat(dx).putFloat(dy).array()
+                        item = TCP_HID_REVERSE_TS to ByteBuffer.allocate(17).order(ByteOrder.BIG_ENDIAN)
+                            .putLong(pts).put(0x01.toByte()).putFloat(dx).putFloat(dy).array()
+                    } else if (item.first == TCP_PONG && item.second.size == 16) {
+                        // Clock sync: t3 = the moment the reply actually leaves.
+                        item = TCP_PONG to ByteBuffer.allocate(24).put(item.second).putLong(nowUs()).array()
                     }
                     s.sealer.writeFrame(s.out, item.first, item.second)
                 }
@@ -711,13 +722,15 @@ class EdgeFlowConnectionService : Service() {
     }
 
     private fun isMove(item: Pair<Int, ByteArray>): Boolean =
-        item.first == TCP_HID_REVERSE && item.second.size == 9 && item.second[0] == 0x01.toByte()
+        item.first == TCP_HID_REVERSE_TS && item.second.size == 17 && item.second[8] == 0x01.toByte()
 
     private fun readLoop(s: Session, inp: DataInputStream, opener: EdgeLinkCrypto.TcpOpener) {
         while (running && s.alive) {
             val (msgType, payload) = opener.readFrame(inp)
+            val t2 = nowUs()
             when (msgType) {
-                TCP_PING -> s.enqueue(TCP_PONG, payload)
+                // PONG = t1 || t2 (receive) || t3 (appended by the writer when it is sent).
+                TCP_PING -> s.enqueue(TCP_PONG, if (payload.size == 8) payload + ByteBuffer.allocate(8).putLong(t2).array() else payload)
                 TCP_KEY_IME_STATE -> if (payload.isNotEmpty()) {
                     val flags = payload[0].toInt() and 0xFF
                     onHostKeyState?.invoke((flags and 1) != 0, (flags and 2) != 0, (flags and 4) != 0)

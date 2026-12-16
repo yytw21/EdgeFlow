@@ -2,6 +2,7 @@
 
 pub mod discovery_v2;
 pub mod link_session;
+pub mod metrics;
 
 use std::fs::File;
 use std::io::{Read, Result};

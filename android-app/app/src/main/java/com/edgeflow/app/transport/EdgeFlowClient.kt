@@ -36,8 +36,11 @@ class EdgeFlowClient {
 
     private fun nowPtsUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000L
 
+    /** Every reverse-HID event carries the phone's send time so the PC can measure latency. */
     private fun sendReverseHid(payload: ByteArray) {
-        EdgeFlowConnectionService.sendTcpFrame(TCP_HID_REVERSE, payload)
+        val framed = ByteBuffer.allocate(8 + payload.size).order(ByteOrder.BIG_ENDIAN)
+            .putLong(EdgeFlowConnectionService.nowUs()).put(payload).array()
+        EdgeFlowConnectionService.sendTcpFrame(EdgeFlowConnectionService.TCP_HID_REVERSE_TS, framed)
     }
 
     fun sendHidMove(dx: Float, dy: Float) {

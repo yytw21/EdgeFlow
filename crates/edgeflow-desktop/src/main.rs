@@ -601,9 +601,9 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
                 _ => "L0 音视频反控",
             };
             for (rc, act, ok, is_pc, sel, title, sub, badge_txt) in [
-                (rc_l, active == ActiveScreen::LeftPhone, l_ok, false, l_sel, if l_ok { l_name.as_str() } else { "左侧设备" }, if l_ok { format!("在线 · {:.1}ms", l_rtt) } else { "等待连接".to_string() }, tier_label(&l_tier)),
+                (rc_l, active == ActiveScreen::LeftPhone, l_ok, false, l_sel, if l_ok { l_name.as_str() } else { "左侧设备" }, if l_ok { online_meta(0, l_rtt) } else { "等待连接".to_string() }, tier_label(&l_tier)),
                 (rc_pc, active == ActiveScreen::Pc, true, true, false, "本机 Windows", format!("{} × {}", pc_w, pc_h), ""),
-                (rc_r, active == ActiveScreen::RightPhone, r_ok, false, r_sel, if r_ok { r_name.as_str() } else { "右侧设备" }, if r_ok { format!("在线 · {:.1}ms", r_rtt) } else { "等待连接".to_string() }, tier_label(&r_tier)),
+                (rc_r, active == ActiveScreen::RightPhone, r_ok, false, r_sel, if r_ok { r_name.as_str() } else { "右侧设备" }, if r_ok { online_meta(1, r_rtt) } else { "等待连接".to_string() }, tier_label(&r_tier)),
             ] {
                 let hov = !is_pc && rc.contains(hx, hy);
                 let (top_c, bot_c) = if act {
@@ -1181,6 +1181,29 @@ fn selection_summary(g: &AppState) -> String {
     }
 }
 
+/// Card subtitle: RTT plus input latency percentiles once enough samples exist.
+fn online_meta(slot: usize, rtt_ms: f64) -> String {
+    let (lat, _) = edgelink_pc::latency_summary(slot);
+    if lat.count >= 20 {
+        format!("在线 · RTT {:.1}ms · 输入 P50 {:.1} / P99 {:.1}ms", rtt_ms, lat.p50_us as f64 / 1000.0, lat.p99_us as f64 / 1000.0)
+    } else {
+        format!("在线 · RTT {:.1}ms", rtt_ms)
+    }
+}
+
+fn latency_json(slot: usize) -> String {
+    let (l, bound) = edgelink_pc::latency_summary(slot);
+    format!(
+        "{{\"n\":{},\"p50\":{:.2},\"p90\":{:.2},\"p99\":{:.2},\"max\":{:.2},\"err\":{}}}",
+        l.count,
+        l.p50_us as f64 / 1000.0,
+        l.p90_us as f64 / 1000.0,
+        l.p99_us as f64 / 1000.0,
+        l.max_us as f64 / 1000.0,
+        bound.map(|b| format!("{:.2}", b as f64 / 1000.0)).unwrap_or_else(|| "null".into())
+    )
+}
+
 /// Rebuilds the PC -> phone audio sinks from the selected, connected sessions.
 fn refresh_primary_audio_target(g: &AppState) {
     let mut sinks = lock(&g.pc_audio_sinks);
@@ -1209,7 +1232,7 @@ fn build_state_json() -> String {
     let primary = if g.left_selected && g.right_selected { "both" } else if g.right_selected { "right" } else { "left" };
     let notifs_json: Vec<String> = g.notifications.iter().map(|n| format!("\"{}\"", json_escape(n))).collect();
     format!(
-        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"notifs\":[{}]}}",
+        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"lat\":[{},{}],\"notifs\":[{}]}}",
         g.left_session.as_ref().is_some_and(|s| s.is_alive()),
         json_escape(&g.left_name),
         g.left_rtt_ms,
@@ -1232,6 +1255,8 @@ fn build_state_json() -> String {
         g.always_verify,
         g.acoustic_pairing,
         json_escape(&edgelink_pc::local_fingerprint()),
+        latency_json(0),
+        latency_json(1),
         notifs_json.join(","),
     )
 }
@@ -1306,6 +1331,14 @@ fn handle_web_action(cmd: &str) -> String {
         "toggle_always_verify" => {
             let on = { let mut g = lock(a); g.always_verify = !g.always_verify; persist_config(&g); g.always_verify };
             set_toast(if on { "已开启：每次连接都需双端输入验证码" } else { "已关闭：受信任设备自动重连" });
+        }
+        "export_latency" => match edgelink_pc::export_latency_csv() {
+            Ok(p) => set_toast(&format!("延迟样本已导出：{}", p.display())),
+            Err(e) => set_toast(&format!("导出失败：{e}")),
+        },
+        "reset_latency" => {
+            edgelink_pc::reset_latency();
+            set_toast("已清空延迟统计，重新开始采样");
         }
         "toggle_acoustic_pairing" => {
             let on = { let mut g = lock(a); g.acoustic_pairing = !g.acoustic_pairing; persist_config(&g); g.acoustic_pairing };

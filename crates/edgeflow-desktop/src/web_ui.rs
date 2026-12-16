@@ -382,6 +382,15 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <div>• <b>端到端加密</b>：X25519 + HKDF 密钥协商，TCP/UDP 全部 AES-256-GCM 认证加密，防重放</div>
       </div>
       <div>
+        <h2>端到端输入延迟</h2>
+        <div class="sub">手机发出输入事件 → 电脑完成注入，经 NTP 式四时间戳时钟同步换算；滑动窗口最近 4096 个样本</div>
+      </div>
+      <div class="notif-box" id="latBox" style="line-height:1.9; color:#cbd5e1; font-size:13.5px;"></div>
+      <div class="row">
+        <button class="btn primary" onclick="act('export_latency')">导出 CSV</button>
+        <button class="btn" onclick="act('reset_latency')">清空重测</button>
+      </div>
+      <div>
         <h2>设备信任管理</h2>
         <div class="sub" id="fpLine">本机密钥指纹：-</div>
       </div>
@@ -418,17 +427,31 @@ async function act(cmd) {
   await fetch('/api/action/' + cmd, { method: 'POST', headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
   poll();
 }
+function meta(rtt, l) {
+  return l.n >= 20
+    ? `在线 · RTT ${rtt.toFixed(1)}ms · 输入 P50 ${l.p50.toFixed(1)} / P99 ${l.p99.toFixed(1)}ms`
+    : `在线 · RTT ${rtt.toFixed(1)}ms`;
+}
 async function poll() {
   try {
     const r = await fetch('/api/state', { headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
     const s = await r.json();
     document.getElementById('nameL').textContent = s.left_ok ? s.left_name : '左侧设备 (OPPO)';
-    document.getElementById('metaL').textContent = s.left_ok ? `在线 · ${s.left_rtt.toFixed(1)}ms` : '等待连接';
+    document.getElementById('metaL').textContent = s.left_ok ? meta(s.left_rtt, s.lat[0]) : '等待连接';
     document.getElementById('metaL').className = 'dev-meta' + (s.left_ok ? ' ok' : '');
     document.getElementById('dotL').className = 'status-dot' + (s.left_ok ? ' online' : '');
 
     document.getElementById('nameR').textContent = s.right_ok ? s.right_name : '右侧设备 (小米)';
-    document.getElementById('metaR').textContent = s.right_ok ? `在线 · ${s.right_rtt.toFixed(1)}ms` : '等待连接';
+    document.getElementById('metaR').textContent = s.right_ok ? meta(s.right_rtt, s.lat[1]) : '等待连接';
+    document.getElementById('latBox').replaceChildren(...['左侧', '右侧'].map((name, i) => {
+      const l = s.lat[i];
+      const d = document.createElement('div');
+      d.textContent = l.n === 0
+        ? `${name}：暂无样本（在手机触控板上滑动即可采样）`
+        : `${name}：样本 ${l.n} · P50 ${l.p50.toFixed(2)} ms · P90 ${l.p90.toFixed(2)} ms · P99 ${l.p99.toFixed(2)} ms · 最大 ${l.max.toFixed(2)} ms` +
+          (l.err === null ? '' : ` · 时钟同步误差 ≤ ±${l.err.toFixed(2)} ms`);
+      return d;
+    }));
     document.getElementById('metaR').className = 'dev-meta' + (s.right_ok ? ' ok' : '');
     document.getElementById('dotR').className = 'status-dot' + (s.right_ok ? ' online' : '');
 

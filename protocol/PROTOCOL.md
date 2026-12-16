@@ -98,16 +98,28 @@ AAD   = len || ctr                    (the first 12 bytes)
 | `0x31` | DRAG_FILE_CHUNK (`id:u32 offset:u64 data`) | PC→phone |
 | `0x32` | DRAG_FILE_COMMIT_DROP (`id:u32 x:u16 y:u16`) | PC→phone |
 | `0x33` | DRAG_FILE_ABORT (`id:u32`) | PC→phone |
-| `0x40` / `0x41` | PING / PONG | both |
+| `0x40` / `0x41` | PING `t1:u64` (sender µs) / PONG `t1 t2 t3` (receive and send µs of the replier; old peers echo `t1` only) | both |
 | `0x50` | NOTIFICATION (`title\|body`) | both |
 | `0x51` | CLIPBOARD_SYNC | both |
 | `0x52` | HID_REVERSE (touchpad, keyboard, air mouse) | phone→PC |
 | `0x53` / `0x54` | VIDEO_NALU / VIDEO_JPEG | phone→PC |
 | `0x55` | CAM_ROTATE | phone→PC |
 | `0x56` | KEY_IME_STATE | PC→phone |
+| `0x57` | HID_REVERSE_TS (`pts_us:u64` phone send time + HID_REVERSE payload) | phone→PC |
 | `0x60` | L1_HID_INPUT | PC→phone |
 | `0x61` | TIER_UPDATE | phone→PC |
 | `0x62` | ADB_PORT_REPORT | phone→PC |
+
+## Latency measurement
+
+The PC syncs clocks NTP-style from PING/PONG:
+
+- `offset = ((t2 - t1) + (t3 - t4)) / 2` (phone minus PC)
+- `rtt = (t4 - t1) - (t3 - t2)`
+
+It trusts only the lowest-RTT exchange of the last 16, so the offset error is at most `min_rtt / 2`.
+
+For every `HID_REVERSE_TS` (and UDP stream `0x02`, using the header PTS), the PC records `t_injected - (pts - offset)`. When moves are merged under congestion, the merged event keeps the oldest timestamp. See `docs/BENCHMARK.md`.
 
 ## Encrypted UDP datagrams
 

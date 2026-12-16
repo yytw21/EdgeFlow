@@ -22,12 +22,13 @@ use edgeflow_media_pc::video::{nv12_to_bgra, nv12_to_yuy2, MfH264Decoder, VCamSh
 use edgeflow_net::bind_udp_with_vpn_bypass;
 use edgeflow_net::discovery_v2::{discover_edgelink_peers, query_mdns_service};
 use edgeflow_net::link_session::{connect_and_handshake, HandshakeOutcome, SecureSession};
+use edgeflow_net::metrics::{mono_us, ClockSync, LatencyStats, LatencySummary};
 use edgeflow_protocol::edgelink::EDGEFLOW_UDP_PORT;
 use edgeflow_protocol::secure::{random_below, UdpSealer};
 use edgeflow_protocol::trust::TrustStore;
 use edgeflow_protocol::{
     ReverseHidEvent, STREAM_AUDIO_PCM, STREAM_HID_REVERSE, STREAM_UDP_HELLO, TCP_ADB_PORT_REPORT,
-    TCP_CAM_ROTATE, TCP_CLIPBOARD_SYNC, TCP_HID_REVERSE, TCP_KEY_IME_STATE, TCP_L1_HID_INPUT,
+    TCP_CAM_ROTATE, TCP_CLIPBOARD_SYNC, TCP_HID_REVERSE, TCP_HID_REVERSE_TS, TCP_KEY_IME_STATE, TCP_L1_HID_INPUT,
     TCP_NOTIFICATION, TCP_PING, TCP_PONG, TCP_TIER_UPDATE, TCP_VIDEO_JPEG, TCP_VIDEO_NALU,
 };
 
@@ -43,6 +44,55 @@ const RECONNECT_PERIOD: Duration = Duration::from_secs(4);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Per-slot clock sync and "phone sends input -> PC finished injecting it" latency.
+#[derive(Default)]
+pub struct SlotMetrics {
+    pub clock: ClockSync,
+    pub hid: LatencyStats,
+}
+
+pub fn metrics(slot: usize) -> &'static Mutex<SlotMetrics> {
+    static METRICS: OnceLock<[Mutex<SlotMetrics>; 2]> = OnceLock::new();
+    &METRICS.get_or_init(Default::default)[slot.min(1)]
+}
+
+fn record_hid_latency(slot: usize, phone_pts_us: u64) {
+    let done = mono_us();
+    let mut m = lock(metrics(slot));
+    let SlotMetrics { clock, hid } = &mut *m;
+    hid.record_event(clock, phone_pts_us, done);
+}
+
+/// Latency summary plus the clock-sync error bound (µs) for one slot.
+pub fn latency_summary(slot: usize) -> (LatencySummary, Option<i64>) {
+    let m = lock(metrics(slot));
+    (m.hid.summary(), m.clock.error_bound_us())
+}
+
+pub fn reset_latency() {
+    for slot in 0..2 {
+        lock(metrics(slot)).hid.clear();
+    }
+}
+
+/// Writes the current latency windows to `%APPDATA%\EdgeLink\latency_<unix>.csv`.
+pub fn export_latency_csv() -> std::io::Result<std::path::PathBuf> {
+    let dir = edgeflow_protocol::edgelink::vault_dir();
+    std::fs::create_dir_all(&dir)?;
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(format!("latency_{secs}.csv"));
+    let mut out = String::from("slot,index,latency_us,sync_error_bound_us\n");
+    for slot in 0..2 {
+        let m = lock(metrics(slot));
+        let bound = m.clock.error_bound_us().map(|b| b.to_string()).unwrap_or_default();
+        for (i, us) in m.hid.samples().enumerate() {
+            out.push_str(&format!("{},{},{},{}\n", if slot == 0 { "left" } else { "right" }, i, us, bound));
+        }
+    }
+    std::fs::write(&path, out)?;
+    Ok(path)
 }
 
 fn now_ms() -> u64 {
@@ -284,6 +334,8 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
     let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(200)));
     let udp_sock = Arc::new(udp_sock);
 
+    // New session: the phone may have rebooted (new clock epoch).
+    lock(metrics(slot)).clock = ClockSync::default();
     let (tx, rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(512);
     let alive = Arc::new(AtomicBool::new(true));
     let last_pong_ms = Arc::new(AtomicU64::new(now_ms()));
@@ -392,7 +444,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                     let _ = tx.try_send((TCP_KEY_IME_STATE, vec![f]));
                 }
                 if tick % 5 == 0 {
-                    let _ = tx.try_send((TCP_PING, now_ms().to_be_bytes().to_vec()));
+                    let _ = tx.try_send((TCP_PING, mono_us().to_be_bytes().to_vec()));
                 }
                 let stale = now_ms().saturating_sub(last_pong.load(Ordering::Acquire));
                 if stale > WATCHDOG_STALE_MS {
@@ -427,8 +479,17 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                 match msg_type {
                     TCP_PONG => {
                         last_pong.store(now_ms(), Ordering::Release);
-                        if let Ok(b) = <[u8; 8]>::try_from(payload.as_slice()) {
-                            let rtt = (now_ms().saturating_sub(u64::from_be_bytes(b)) as f64).clamp(0.2, 999.0);
+                        let t4 = mono_us();
+                        let be = |i: usize| payload.get(i..i + 8).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes);
+                        if let Some(t1) = be(0) {
+                            // New phones answer t1 || t2 || t3 (their receive/send times) for clock sync.
+                            let mut rtt_us = t4.saturating_sub(t1) as i64;
+                            if let (Some(t2), Some(t3)) = (be(8), be(16)) {
+                                let mut m = lock(metrics(slot));
+                                m.clock.add(t1, t2, t3, t4);
+                                rtt_us = m.clock.last_rtt_us().unwrap_or(rtt_us);
+                            }
+                            let rtt = (rtt_us as f64 / 1000.0).clamp(0.01, 999.0);
                             if let Some(a) = APP.get() {
                                 if let Ok(mut g) = a.try_lock() {
                                     if slot == 0 { g.left_rtt_ms = rtt } else { g.right_rtt_ms = rtt }
@@ -442,6 +503,13 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                     TCP_HID_REVERSE => {
                         if let Some(ev) = ReverseHidEvent::decode(&payload) {
                             injector.handle_event(ev);
+                        }
+                    }
+                    TCP_HID_REVERSE_TS if payload.len() > 8 => {
+                        if let Some(ev) = ReverseHidEvent::decode(&payload[8..]) {
+                            injector.handle_event(ev);
+                            let pts = u64::from_be_bytes(payload[..8].try_into().unwrap_or_default());
+                            record_hid_latency(slot, pts);
                         }
                     }
                     TCP_VIDEO_JPEG => {
@@ -545,6 +613,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                     STREAM_HID_REVERSE => {
                         if let Some(ev) = ReverseHidEvent::decode(&payload) {
                             injector.handle_event(ev);
+                            record_hid_latency(slot, hdr.pts_us);
                         }
                     }
                     STREAM_AUDIO_PCM => {

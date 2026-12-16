@@ -77,6 +77,8 @@ pub const TCP_VIDEO_NALU: u8 = 0x53;
 pub const TCP_VIDEO_JPEG: u8 = 0x54;
 pub const TCP_CAM_ROTATE: u8 = 0x55;
 pub const TCP_KEY_IME_STATE: u8 = 0x56;
+/// Phone -> PC reverse HID with the phone's send timestamp: `[pts_us: u64 BE][HID payload]`.
+pub const TCP_HID_REVERSE_TS: u8 = 0x57;
 pub const TCP_L1_HID_INPUT: u8 = 0x60;
 pub const TCP_TIER_UPDATE: u8 = 0x61;
 pub const TCP_ADB_PORT_REPORT: u8 = 0x62;
