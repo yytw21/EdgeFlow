@@ -1,38 +1,49 @@
+# Builds and launches EdgeFlow. Optionally installs the Android app on every phone that is
+# currently attached over ADB (USB or wireless). Nothing here is machine-specific:
+#   -Adb      path to adb.exe (default: from ANDROID_SDK_ROOT / ANDROID_HOME / PATH)
+#   -Install  build and install the Android app + push the L2 agent to attached phones
 param(
-    [string]$Adb = "E:\Android\Sdk\platform-tools\adb.exe",
-    [string]$LeftSerial = "192.168.137.21:5555",
-    [string]$RightSerial = "192.168.137.247:5555",
-    [string]$ApkPath = "$PSScriptRoot\..\android-agent\app\build\outputs\apk\debug\app-debug.apk",
-    [string]$HostExe = "$PSScriptRoot\..\pc-host\target\release\edgeflow-host.exe"
+    [string]$Adb = "",
+    [switch]$Install
 )
 
 $ErrorActionPreference = "Stop"
+$root = Resolve-Path "$PSScriptRoot\.."
 
-function Start-DeviceAgent($serial, $ctrlPort, $audioPort, $label) {
-    Write-Host "[$label] Pushing APK to $serial..."
-    & $Adb -s $serial push $ApkPath /data/local/tmp/edgeflow-agent.apk | Out-Null
-
-    Write-Host "[$label] Stopping any old EdgeFlowAgent..."
-    & $Adb -s $serial shell "pkill -f com.edgeflow.agent.EdgeFlowAgent || true" | Out-Null
-
-    Write-Host "[$label] Setting up adb forward tcp:$ctrlPort->27183, tcp:$audioPort->27184..."
-    & $Adb -s $serial forward tcp:$ctrlPort tcp:27183
-    & $Adb -s $serial forward tcp:$audioPort tcp:27184
-
-    Write-Host "[$label] Launching app_process64 EdgeFlowAgent..."
-    & $Adb -s $serial shell "nohup sh -c 'CLASSPATH=/data/local/tmp/edgeflow-agent.apk app_process64 /system/bin com.edgeflow.agent.EdgeFlowAgent --port 27183 --audio-port 27184 >/data/local/tmp/edgeflow.log 2>&1' >/dev/null 2>&1 &"
+function Find-Adb {
+    if ($Adb -and (Test-Path $Adb)) { return $Adb }
+    foreach ($sdk in @($env:ANDROID_SDK_ROOT, $env:ANDROID_HOME, "$env:LOCALAPPDATA\Android\Sdk")) {
+        if ($sdk) {
+            $p = Join-Path $sdk "platform-tools\adb.exe"
+            if (Test-Path $p) { return $p }
+        }
+    }
+    $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
 }
 
-Start-DeviceAgent -serial $LeftSerial -ctrlPort 27183 -audioPort 27184 -label "LEFT:OPPO"
-Start-DeviceAgent -serial $RightSerial -ctrlPort 27185 -audioPort 27186 -label "RIGHT:Xiaomi"
+Write-Host "=== Building EdgeFlow desktop (release) ==="
+Push-Location $root
+cargo build --release -p edgeflow-desktop
+Pop-Location
 
-Start-Sleep -Seconds 1
-
-Write-Host "`n=== Device Agent Logs ==="
-foreach ($d in @($LeftSerial, $RightSerial)) {
-    Write-Host "--- $d ---"
-    & $Adb -s $d shell "cat /data/local/tmp/edgeflow.log"
+if ($Install) {
+    $adbExe = Find-Adb
+    if (-not $adbExe) { throw "adb.exe not found: pass -Adb or set ANDROID_SDK_ROOT" }
+    Write-Host "=== Building Android app and L2 agent ==="
+    Push-Location "$root\android-app";   & gradle assembleDebug; Pop-Location
+    Push-Location "$root\android-agent"; & gradle assembleDebug; Pop-Location
+    $appApk   = "$root\android-app\app\build\outputs\apk\debug\app-debug.apk"
+    $agentApk = "$root\android-agent\app\build\outputs\apk\debug\app-debug.apk"
+    $serials = & $adbExe devices | Select-Object -Skip 1 | Where-Object { $_ -match "\tdevice$" } | ForEach-Object { ($_ -split "\t")[0] }
+    foreach ($s in $serials) {
+        Write-Host "[$s] installing app and pushing agent"
+        & $adbExe -s $s install -r $appApk | Out-Null
+        & $adbExe -s $s push $agentApk /data/local/tmp/edgeflow-agent.apk | Out-Null
+    }
 }
 
-Write-Host "`n=== Launching edgeflow-host.exe ==="
-& $HostExe --left 127.0.0.1:27183 --right 127.0.0.1:27185 --left-audio 127.0.0.1:27184 --right-audio 127.0.0.1:27186 @args
+Write-Host "=== Launching EdgeFlow ==="
+Write-Host "New phones: both screens show a 6-digit one-time code. Type the code shown on the OTHER device and confirm on both."
+Start-Process -FilePath "$root\target\release\edgeflow-desktop.exe"
