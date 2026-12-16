@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::net::UdpSocket;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,12 +127,15 @@ pub fn spawn_wasapi_mixer(left: Arc<AudioClockRing>, right: Arc<AudioClockRing>)
     });
 }
 
+/// Receives one encoded audio packet plus its PTS; returns `true` if it was sent.
+pub type AudioSink = Arc<dyn Fn(&[u8], u64) -> bool + Send + Sync>;
+
 /// Captures Windows PC system audio via WASAPI Loopback using the active endpoint's native MixFormat
-/// (converting Float32/Int16 & any sample rate to 48kHz stereo 16-bit PCM) and streams over UDP :27202
-/// to all connected phones. Automatically re-attaches if the default playback device changes (e.g. plugging headset).
+/// (converting Float32/Int16 & any sample rate to 48kHz stereo 16-bit PCM), IMA-ADPCM encodes it and
+/// hands each 10 ms packet to every sink (each sink encrypts for one authenticated phone session). Automatically re-attaches if the default playback device changes (e.g. plugging headset).
 pub fn spawn_wasapi_loopback_to_phone(
     enabled: Arc<AtomicBool>,
-    target_addrs: Arc<Mutex<Vec<String>>>,
+    sinks: Arc<Mutex<Vec<AudioSink>>>,
     pkts_sent: Arc<AtomicU64>,
 ) {
     thread::spawn(move || unsafe {
@@ -146,12 +148,6 @@ pub fn spawn_wasapi_loopback_to_phone(
         }
         let ev = *(enumerator as *const *const *const c_void);
         let get_def: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*ev.add(4));
-
-        // Prefer binding to local hotspot/LAN NIC to bypass global VPN/TUN, fallback to 0.0.0.0:0
-        let sock = UdpSocket::bind("192.168.137.1:0")
-            .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
-            .ok();
-        let Some(sock) = sock else { return; };
 
         let mut encoder = StereoImaEncoder::new();
         let mut pcm_accum: Vec<i16> = Vec::with_capacity(4096);
@@ -252,9 +248,9 @@ pub fn spawn_wasapi_loopback_to_phone(
                             seq = seq.wrapping_add(1);
                             encoder.encode_packet(seq, pts_us, &pcm_accum[..960], &mut pkt_buf);
                             pcm_accum.drain(..960);
-                            let dests = target_addrs.lock().unwrap().clone();
-                            for dest in &dests {
-                                if sock.send_to(&pkt_buf, dest).is_ok() {
+                            let targets = sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            for sink in &targets {
+                                if sink(&pkt_buf, pts_us) {
                                     pkts_sent.fetch_add(1, Ordering::Relaxed);
                                 }
                             }

@@ -1,7 +1,7 @@
-//! EdgeLink v2 4-Channel Zero-ADB Discovery:
+//! EdgeLink 4-Channel Zero-ADB Discovery:
 //! 1. Physical NIC enumeration via GetAdaptersAddresses + IP_UNICAST_IF broadcast (:27204)
 //! 2. Pure-Rust mDNS (_edgelink._tcp.local., _adb-tls-pairing._tcp.local., _adb-tls-connect._tcp.local.)
-//! 3. 0ms concurrent unicast probe of peers.json last_known_ips
+//! 3. 0ms concurrent unicast probe of trusted peers' last known IPs
 //! 4. USB RNDIS tethering gateway & Windows Mobile Hotspot (192.168.137.x) detection
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 
 use edgeflow_protocol::edgelink::{
-    DiscoveryReply, EdgeLinkVault, EDGELINK_DISCOVERY_PORT, EDGELINK_DISCOVER_MAGIC,
+    DiscoveryReply, EDGELINK_DISCOVERY_PORT, EDGELINK_DISCOVER_MAGIC,
 };
 
 use crate::bind_socket_unicast_if;
@@ -234,7 +234,7 @@ pub fn enumerate_physical_nics() -> Vec<NicInterface> {
 }
 
 /// Runs a fast 4-channel EdgeLink v2 discovery sweep (~550ms window) and returns all responding peers.
-pub fn discover_edgelink_peers(vault: &EdgeLinkVault, timeout: Duration) -> Vec<DiscoveredPeer> {
+pub fn discover_edgelink_peers(known_ips: &[Ipv4Addr], timeout: Duration) -> Vec<DiscoveredPeer> {
     let nics = enumerate_physical_nics();
     let mut sockets: Vec<UdpSocket> = Vec::new();
 
@@ -270,15 +270,8 @@ pub fn discover_edgelink_peers(vault: &EdgeLinkVault, timeout: Duration) -> Vec<
     // Channel 3: 0ms concurrent unicast probe of peers.json last_known_ips
     if let Ok(uni_sock) = UdpSocket::bind("0.0.0.0:0") {
         let _ = uni_sock.set_nonblocking(true);
-        for peer in &vault.peers {
-            for ip_str in &peer.last_known_ips {
-                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                    let _ = uni_sock.send_to(
-                        EDGELINK_DISCOVER_MAGIC,
-                        SocketAddrV4::new(ip, EDGELINK_DISCOVERY_PORT),
-                    );
-                }
-            }
+        for ip in known_ips {
+            let _ = uni_sock.send_to(EDGELINK_DISCOVER_MAGIC, SocketAddrV4::new(*ip, EDGELINK_DISCOVERY_PORT));
         }
         sockets.push(uni_sock);
     }

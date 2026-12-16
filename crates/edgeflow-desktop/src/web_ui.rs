@@ -22,7 +22,7 @@ impl CameraFrameHub {
     pub fn push_jpeg(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             self.active.store(0, Ordering::Release);
-            let mut g = self.frame.lock().unwrap();
+            let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
             g.0 = g.0.wrapping_add(1);
             g.1.clear();
             self.cvar.notify_all();
@@ -33,7 +33,7 @@ impl CameraFrameHub {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
         self.active.store(now_ms, Ordering::Release);
-        let mut g = self.frame.lock().unwrap();
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = g.0.wrapping_add(1);
         g.1.resize(bytes.len(), 0);
         g.1.copy_from_slice(bytes);
@@ -60,6 +60,31 @@ pub fn cam_hub() -> Arc<CameraFrameHub> {
     CAM_HUB.get_or_init(CameraFrameHub::new).clone()
 }
 
+/// Per-launch random token. The local panel only works for pages served by this process, so a
+/// malicious website cannot drive it (CSRF) or read it via DNS rebinding.
+fn session_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        edgeflow_protocol::edgelink::bytes_to_hex(&edgeflow_protocol::secure::random_bytes::<16>())
+    })
+}
+
+fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn respond(s: &mut std::net::TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(hdr.as_bytes());
+    let _ = s.write_all(body);
+}
+
 pub fn spawn_web_ui_server(get_state: StateJsonFn, on_action: ActionFn) {
     let hub = cam_hub();
     thread::spawn(move || {
@@ -80,41 +105,44 @@ fn handle_http(mut s: std::net::TcpStream, get_state: StateJsonFn, on_action: Ac
     if n == 0 { return; }
     let req = String::from_utf8_lossy(&req_buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    if path == "/" || path.starts_with("/index") {
-        let body = UI_HTML.as_bytes();
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(body);
-    } else if path == "/api/state" {
-        let json = get_state();
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            json.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(json.as_bytes());
-    } else if let Some(cmd) = path.strip_prefix("/api/action/") {
+    // DNS-rebinding defence: only our own origin is served.
+    let host_ok = matches!(header(&req, "Host"), Some("127.0.0.1:27280") | Some("localhost:27280"));
+    if !host_ok {
+        respond(&mut s, "421 Misdirected Request", "text/plain", b"");
+        return;
+    }
+    let token = session_token();
+    let token_ok = header(&req, "X-EdgeFlow-Token") == Some(token)
+        || query.split('&').any(|kv| kv == format!("t={token}"));
+
+    if method == "GET" && (path == "/" || path.starts_with("/index")) {
+        let html = UI_HTML.replace("__EF_TOKEN__", token);
+        respond(&mut s, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+        return;
+    }
+    if !token_ok {
+        respond(&mut s, "403 Forbidden", "text/plain", b"");
+        return;
+    }
+    if method == "GET" && path == "/api/state" {
+        respond(&mut s, "200 OK", "application/json; charset=utf-8", get_state().as_bytes());
+    } else if let Some(cmd) = path.strip_prefix("/api/action/").filter(|_| method == "POST") {
         let res = on_action(cmd);
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            res.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(res.as_bytes());
-    } else if path.starts_with("/cam.mjpg") {
+        respond(&mut s, "200 OK", "application/json; charset=utf-8", res.as_bytes());
+    } else if method == "GET" && path == "/cam.mjpg" {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=edgeflowframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         if s.write_all(hdr.as_bytes()).is_err() { return; }
         let mut last_seq = 0u64;
         loop {
             let jpg = {
-                let mut g = hub.frame.lock().unwrap();
+                let mut g = hub.frame.lock().unwrap_or_else(|e| e.into_inner());
                 while g.0 == last_seq {
-                    g = hub.cvar.wait(g).unwrap();
+                    g = hub.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
                 last_seq = g.0;
                 g.1.clone()
@@ -296,7 +324,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <div class="sub">手机打开「无线摄像头」后画面自动呈现 · 支持远程前/后摄切换、旋转与变焦</div>
       </div>
       <div class="cam-stage" id="camStage">
-        <img id="camImg" src="/cam.mjpg" alt="camera" />
+        <img id="camImg" src="/cam.mjpg?t=__EF_TOKEN__" alt="camera" />
         <div class="cam-empty">等待手机摄像头画面推流<br/>在手机「音视频」页点击开启全屏相机取景</div>
       </div>
       <div class="row">
@@ -349,7 +377,21 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <div>• <b>紧急切回电脑</b>：快速连按两下 <b>Esc</b> / <b>Ctrl+Alt+Esc</b> / <b>Ctrl+Shift+Esc</b></div>
         <div>• <b>断线自动解锁</b>：手机断开或超时 250ms 自动释放 Windows 键鼠，绝不锁死</div>
         <div>• <b>手机全键盘手势</b>：左下角划向中心 → 横版触控鼠；右下角划向中心 → 缺失键位/符号；长按 3 秒 → 拖拽交换键位</div>
-        <div>• <b>物理网卡直通</b>：启用 <code>IP_UNICAST_IF</code> 绕过全局 VPN；ADB 反向隧道 <code>27203</code> 穿透防火墙</div>
+        <div>• <b>物理网卡直通</b>：启用 <code>IP_UNICAST_IF</code> 绕过全局 VPN</div>
+        <div>• <b>双端验证</b>：新设备连接时电脑与手机同时弹窗，双方互相输入对方屏幕上的 6 位一次性验证码并确认后才建立连接</div>
+        <div>• <b>端到端加密</b>：X25519 + HKDF 密钥协商，TCP/UDP 全部 AES-256-GCM 认证加密，防重放</div>
+      </div>
+      <div>
+        <h2>设备信任管理</h2>
+        <div class="sub" id="fpLine">本机密钥指纹：-</div>
+      </div>
+      <div class="pill-card" onclick="act('toggle_always_verify')">
+        <span>每次连接都要求双端输入验证码（更安全，但重连时需要再次输入）</span>
+        <div class="switch" id="swAlwaysVerify"></div>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="if (confirm('移除左侧设备的信任？下次连接需要重新双端验证。')) act('forget_left')">移除左侧设备信任</button>
+        <button class="btn" onclick="if (confirm('移除右侧设备的信任？下次连接需要重新双端验证。')) act('forget_right')">移除右侧设备信任</button>
       </div>
     </div>
 
@@ -360,6 +402,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
   </div>
 
 <script>
+const EF_TOKEN = '__EF_TOKEN__';
 let currentTab = 0;
 let wasCamLive = false;
 function showTab(i, el) {
@@ -368,12 +411,12 @@ function showTab(i, el) {
   document.querySelectorAll('.nav-item').forEach((n, idx) => n.classList.toggle('active', idx === i));
 }
 async function act(cmd) {
-  await fetch('/api/action/' + cmd);
+  await fetch('/api/action/' + cmd, { method: 'POST', headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
   poll();
 }
 async function poll() {
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state', { headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
     const s = await r.json();
     document.getElementById('nameL').textContent = s.left_ok ? s.left_name : '左侧设备 (OPPO)';
     document.getElementById('metaL').textContent = s.left_ok ? `在线 · ${s.left_rtt.toFixed(1)}ms` : '等待连接';
@@ -400,6 +443,8 @@ async function poll() {
     document.getElementById('swPh2Pc').classList.toggle('on', s.ph2pc);
     document.getElementById('swPc2Ph').classList.toggle('on', s.pc2ph);
     document.getElementById('toast').textContent = s.toast;
+    document.getElementById('swAlwaysVerify').classList.toggle('on', !!s.always_verify);
+    document.getElementById('fpLine').textContent = '本机密钥指纹：' + (s.fingerprint || '-');
 
     const stage = document.getElementById('camStage');
     const img = document.getElementById('camImg');
@@ -411,7 +456,13 @@ async function poll() {
     wasCamLive = s.cam_live;
 
     if (s.notifs && s.notifs.length > 0) {
-      document.getElementById('notifBox').innerHTML = s.notifs.map(n => `<div class="notif-item">${n}</div>`).join('');
+      const box = document.getElementById('notifBox');
+      box.replaceChildren(...s.notifs.map(n => {
+        const d = document.createElement('div');
+        d.className = 'notif-item';
+        d.textContent = n; // phone-supplied text: never parse as HTML
+        return d;
+      }));
     }
   } catch (e) {}
 }

@@ -1,22 +1,22 @@
 #![windows_subsystem = "windows"]
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types)]
 
 mod cam_preview;
 mod config;
-mod discovery;
 mod edgelink_pc;
+mod pair_dialog;
 mod qr;
 mod ui_gdiplus;
 mod web_ui;
 
 use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,20 +25,19 @@ use edgeflow_hid_pc::forward::{
     init_hook_context, run_hook_loop, ActiveScreen, DeviceConn, HookContext, PhoneDisplay,
     TopologyStateMachine,
 };
-use edgeflow_hid_pc::reverse::SubPixelInjector;
 use edgeflow_hid_pc::win32::{enable_per_monitor_dpi, to_wide, VirtualScreenRect, MSG};
-use edgeflow_media_pc::audio::{spawn_wasapi_loopback_to_phone, spawn_wasapi_mixer, AudioClockRing};
-use edgeflow_media_pc::video::{nv12_to_bgra, nv12_to_yuy2, MfH264Decoder, NaluReassembler, VCamShmWriter};
-use edgeflow_net::{
-    bind_udp_with_vpn_bypass, send_cam_ctrl_json, send_clipboard_to_phone, send_drag_commit_drop,
-    send_notification_to_phone, start_drag_file_preupload, ActiveDragTransfer,
-};
+use edgeflow_media_pc::audio::{spawn_wasapi_loopback_to_phone, spawn_wasapi_mixer, AudioClockRing, AudioSink};
+use edgeflow_net::{drag_commit_payload, start_drag_file_preupload, ActiveDragTransfer};
 use edgeflow_protocol::edgelink::detect_pocketfs_path;
 use edgeflow_protocol::{
-    read_tcp_frame, ReverseHidEvent, UdpHeader, STREAM_AUDIO_PCM, STREAM_HID_REVERSE,
-    STREAM_VIDEO_NALU, TCP_CAM_CTRL, TCP_CAM_ROTATE, TCP_CLIPBOARD_SYNC, TCP_HID_REVERSE,
-    TCP_NOTIFICATION, TCP_VIDEO_JPEG, TCP_VIDEO_NALU, UDP_HEADER_LEN,
+    TCP_CAM_CTRL, TCP_CLIPBOARD_SYNC, TCP_DRAG_FILE_ABORT, TCP_DRAG_FILE_COMMIT_DROP, TCP_NOTIFICATION,
 };
+
+/// Locks a mutex, recovering the data if a panicking thread poisoned it (one crashed worker
+/// must not take the whole UI down with cascading `unwrap` panics).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WIN_W: i32 = 860;
@@ -136,7 +135,6 @@ extern "system" {
     fn TranslateMessage(lpMsg: *const MSG) -> i32;
     fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     fn LoadCursorW(hInstance: *mut c_void, lpCursorName: *const u16) -> *mut c_void;
-    fn SetCursor(hCursor: *mut c_void) -> *mut c_void;
     fn LoadIconW(hInstance: *mut c_void, lpIconName: *const u16) -> *mut c_void;
     fn LoadImageW(hInst: *mut c_void, name: *const u16, img_type: u32, cx: i32, cy: i32, fuLoad: u32) -> *mut c_void;
     fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
@@ -173,15 +171,9 @@ extern "system" {
     fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
     fn DeleteDC(hdc: *mut c_void) -> i32;
     fn BitBlt(hdc: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, src: *mut c_void, x1: i32, y1: i32, rop: u32) -> i32;
-    fn StretchBlt(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, x1: i32, y1: i32, w1: i32, h1: i32, rop: u32) -> i32;
-    fn SetStretchBltMode(hdc: *mut c_void, mode: i32) -> i32;
-    fn SetBrushOrgEx(hdc: *mut c_void, x: i32, y: i32, lppt: *mut c_void) -> i32;
     fn CreateSolidBrush(color: u32) -> *mut c_void;
-    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> *mut c_void;
     fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
     fn DeleteObject(ho: *mut c_void) -> i32;
-    fn RoundRect(hdc: *mut c_void, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
-    fn Ellipse(hdc: *mut c_void, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn CreateFontW(
@@ -239,13 +231,11 @@ const RC_T3_TRAY: RECT = RECT { left: 204, top: 278, right: 396, bottom: 326 };
 const RC_T3_QR_L2: RECT = RECT { left: 410, top: 278, right: 610, bottom: 326 };
 const RC_T3_HOTSPOT: RECT = RECT { left: 624, top: 278, right: 824, bottom: 326 };
 const RC_T3_POCKETFS: RECT = RECT { left: 204, top: 342, right: 416, bottom: 388 };
-const RC_SAS_CONFIRM: RECT = RECT { left: 680, top: 422, right: 824, bottom: 460 };
 const RC_QR_CLOSE: RECT = RECT { left: 460, top: 390, right: 580, bottom: 428 };
 
 struct AppState {
     hwnd: usize,
     tab: u8,
-    hover: u8,
     hover_x: i32,
     hover_y: i32,
     hook_ctx: Arc<Mutex<HookContext>>,
@@ -254,28 +244,28 @@ struct AppState {
     left_serial: String,
     right_serial: String,
     left_ip: String,
+    right_ip: String,
     left_rtt_ms: f64,
     right_rtt_ms: f64,
     left_tier: String,
     right_tier: String,
     left_session: Option<edgelink_pc::SlotSessionHandle>,
     right_session: Option<edgelink_pc::SlotSessionHandle>,
-    pending_sas: Option<edgelink_pc::PendingSasPairing>,
     qr_overlay: Option<(String, String)>,
     audio_ring: Arc<AudioClockRing>,
     pocketfs_path: Option<std::path::PathBuf>,
     center_stage_on: bool,
-    phone_to_pc_audio: bool,
+    phone_to_pc_audio: Arc<AtomicBool>,
     pc_to_phone_audio: Arc<AtomicBool>,
-    pc_audio_targets: Arc<Mutex<Vec<String>>>,
+    pc_audio_sinks: Arc<Mutex<Vec<AudioSink>>>,
     pc_audio_pkts: Arc<AtomicU64>,
-    left_audio_target: Option<String>,
-    right_audio_target: Option<String>,
+    /// Force the two-sided code prompt on every connection, even for trusted phones.
+    always_verify: bool,
     left_selected: bool,  // default true (left device selected by default)
     right_selected: bool, // can be toggled independently for multi-device selection
     notifications: Vec<String>,
     toast: String,
-    active_drag: Option<ActiveDragTransfer>,
+    active_drag: Option<(usize, ActiveDragTransfer)>,
     cam_rot: u8,
     zoom_level: f32,
     torch_on: bool,
@@ -285,7 +275,7 @@ static APP: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 
 fn set_toast(msg: &str) {
     if let Some(a) = APP.get() {
-        let hwnd = { let mut g = a.lock().unwrap(); g.toast = msg.to_string(); g.hwnd };
+        let hwnd = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.toast = msg.to_string(); g.hwnd };
         if hwnd != 0 { unsafe { InvalidateRect(hwnd as *mut c_void, null_mut(), 0); } }
     }
 }
@@ -328,18 +318,15 @@ fn write_pc_clipboard(text: &str) {
     }
 }
 
-fn find_adb() -> String {
-    config::find_adb()
-}
-
 fn persist_config(g: &AppState) {
     config::EdgeFlowConfig {
         left_serial: g.left_serial.clone(),
         right_serial: g.right_serial.clone(),
         left_selected: g.left_selected,
         right_selected: g.right_selected,
-        phone_to_pc_audio: g.phone_to_pc_audio,
+        phone_to_pc_audio: g.phone_to_pc_audio.load(Ordering::Acquire),
         pc_to_phone_audio: g.pc_to_phone_audio.load(Ordering::Acquire),
+        always_verify: g.always_verify,
     }
     .save();
 }
@@ -372,114 +359,9 @@ fn connect_daemon(addr: &str, target: ActiveScreen) -> Option<(DeviceConn, Phone
 
 fn silent_sync_devices() {
     if let Some(a) = APP.get() {
-        let ring = a.lock().unwrap().audio_ring.clone();
-        edgelink_pc::sync_edgelink_v2(ring);
+        let ring = lock(a).audio_ring.clone();
+        edgelink_pc::connect_peers(ring, true);
     }
-}
-
-fn legacy_adb_sync_unused() {
-    thread::spawn(|| {
-        set_toast("正在扫描并连接手机设备...");
-        let adb = find_adb();
-        let Ok(out) = Command::new(&adb).args(["devices", "-l"]).creation_flags(CREATE_NO_WINDOW).output() else {
-            set_toast("未找到 ADB 工具");
-            return;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut devices: Vec<(String, String)> = Vec::new();
-        for line in text.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "device" {
-                let serial = parts[0].to_string();
-                let model = parts.iter().find_map(|p| p.strip_prefix("model:")).unwrap_or(&serial).to_string();
-                devices.push((serial, model));
-            }
-        }
-        if devices.is_empty() {
-            set_toast("未检测到在线手机 · 请确认 USB 或无线调试已连接");
-            return;
-        }
-
-        // Sort devices using user's persisted Left/Right topology preference (zero hardcoded phone models!)
-        let (saved_left, saved_right) = APP.get().map(|a| {
-            let g = a.lock().unwrap();
-            (g.left_serial.clone(), g.right_serial.clone())
-        }).unwrap_or_default();
-
-        devices.sort_by_key(|(serial, model)| {
-            if !saved_left.is_empty() && (serial == &saved_left || model == &saved_left) {
-                0
-            } else if !saved_right.is_empty() && (serial == &saved_right || model == &saved_right) {
-                2
-            } else {
-                1
-            }
-        });
-
-        let daemon_apk_path = config::find_daemon_apk();
-        let daemon_apk = daemon_apk_path.to_string_lossy().to_string();
-        let mut count = 0;
-        for (idx, (serial, model)) in devices.iter().take(2).enumerate() {
-            let slot = if devices.len() == 1 && !saved_right.is_empty() && (serial == &saved_right || model == &saved_right) {
-                1
-            } else {
-                idx
-            };
-            let hid_port = if slot == 0 { 27183 } else { 27185 };
-            let drop_port = if slot == 0 { 27210 } else { 27211 };
-            if daemon_apk_path.exists() {
-                let _ = Command::new(&adb).args(["-s", serial, "push", &daemon_apk, "/data/local/tmp/edgeflow-agent.apk"]).creation_flags(CREATE_NO_WINDOW).output();
-            }
-            let _ = Command::new(&adb).args(["-s", serial, "shell", "pkill -f com.edgeflow.agent.EdgeFlowAgent || true"]).creation_flags(CREATE_NO_WINDOW).output();
-            let _ = Command::new(&adb).args(["-s", serial, "forward", &format!("tcp:{}", hid_port), "tcp:27183"]).creation_flags(CREATE_NO_WINDOW).output();
-            let _ = Command::new(&adb).args(["-s", serial, "forward", &format!("tcp:{}", drop_port), "tcp:27201"]).creation_flags(CREATE_NO_WINDOW).output();
-            let _ = Command::new(&adb).args(["-s", serial, "reverse", "tcp:27203", "tcp:27203"]).creation_flags(CREATE_NO_WINDOW).output();
-            let _ = Command::new(&adb).args(["-s", serial, "shell", "nohup sh -c 'CLASSPATH=/data/local/tmp/edgeflow-agent.apk app_process64 /system/bin com.edgeflow.agent.EdgeFlowAgent --port 27183 --audio-port 27184 >/data/local/tmp/edgeflow.log 2>&1' >/dev/null 2>&1 &"]).creation_flags(CREATE_NO_WINDOW).output();
-
-            thread::sleep(Duration::from_millis(400));
-            let target = if slot == 0 { ActiveScreen::LeftPhone } else { ActiveScreen::RightPhone };
-            let direct_addr = serial.split(':').next()
-                .filter(|ip| ip.contains('.'))
-                .map(|ip| format!("{}:27183", ip));
-            let conn_res = direct_addr.as_deref()
-                .and_then(|addr| connect_daemon(addr, target))
-                .or_else(|| connect_daemon(&format!("127.0.0.1:{}", hid_port), target));
-            if let Some((conn, disp, rtt)) = conn_res {
-                count += 1;
-                if let Some(a) = APP.get() {
-                    let mut g = a.lock().unwrap();
-                    {
-                        let mut ctx = g.hook_ctx.lock().unwrap();
-                        if slot == 0 { ctx.topology.left_phone = disp; ctx.left_conn = Some(conn); }
-                        else { ctx.topology.right_phone = disp; ctx.right_conn = Some(conn); }
-                    }
-                    if let Some(ip) = serial.split(':').next() {
-                        if ip.contains('.') {
-                            let dest = format!("{}:27202", ip);
-                            if slot == 0 {
-                                g.left_ip = ip.to_string();
-                                g.left_audio_target = Some(dest);
-                            } else {
-                                g.right_audio_target = Some(dest);
-                            }
-                        }
-                    }
-                    if slot == 0 {
-                        g.left_name = model.clone();
-                        g.left_serial = model.clone();
-                        g.left_rtt_ms = rtt;
-                    } else {
-                        g.right_name = model.clone();
-                        g.right_serial = model.clone();
-                        g.right_rtt_ms = rtt;
-                    }
-                    refresh_primary_audio_target(&g);
-                    persist_config(&g);
-                }
-            }
-        }
-        set_toast(&format!("已连接 {} 台手机 · 滑动鼠标抵住屏幕左/右边缘即可穿屏 · 连按两下 Esc 切回", count));
-    });
 }
 
 /// Queries Windows' true CapsLock state and foreground IME Chinese/English conversion mode.
@@ -506,175 +388,55 @@ fn query_windows_key_ime_state() -> u8 {
     }
 }
 
-fn spawn_notif_and_clip_server() {
-    thread::spawn(|| {
-        let Ok(listener) = TcpListener::bind("0.0.0.0:27203") else { return; };
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_nodelay(true);
-            let mut tx_clone = stream.try_clone().ok();
-            let alive = Arc::new(AtomicBool::new(true));
-            let alive_bg = alive.clone();
-
-            // Periodically sync true Windows CapsLock + Chinese/English IME state back to Android
-            if let Some(mut tx) = tx_clone.take() {
-                thread::spawn(move || {
-                    let mut last_flags: u8 = 0xFF;
-                    while alive_bg.load(Ordering::Acquire) {
-                        let f = query_windows_key_ime_state();
-                        if f != last_flags {
-                            last_flags = f;
-                            if tx.write_all(&[0x56, f]).is_err() || tx.flush().is_err() {
-                                break;
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(200));
-                    }
-                });
-            }
-
-            thread::spawn(move || {
-                let mut s = stream;
-                let mut injector = SubPixelInjector::new();
-                let mut h264_dec: Option<MfH264Decoder> = None;
-                let mut shm_writer: Option<VCamShmWriter> = None;
-                let mut nv12_buf = Vec::new();
-                let mut yuy2_buf = Vec::new();
-                let mut bgra_buf = Vec::new();
-
-                while let Ok((msg_type, payload)) = read_tcp_frame(&mut s) {
-                    match msg_type {
-                        TCP_HID_REVERSE => {
-                            if let Some(ev) = ReverseHidEvent::decode(&payload) {
-                                injector.handle_event(ev);
-                            }
-                        }
-                        TCP_VIDEO_JPEG => {
-                            web_ui::cam_hub().push_jpeg(&payload);
-                            if payload.is_empty() {
-                                cam_preview::hide_preview_window();
-                                set_toast("手机无线摄像头已关闭");
-                            } else {
-                                cam_preview::push_preview_jpeg(&payload);
-                            }
-                        }
-                        TCP_CAM_ROTATE => {
-                            if let Some(&q) = payload.first() {
-                                cam_preview::set_preview_rotation(q);
-                                if let Some(a) = APP.get() {
-                                    a.lock().unwrap().cam_rot = q % 4;
-                                }
-                            }
-                        }
-                        TCP_VIDEO_NALU => {
-                            if payload.is_empty() {
-                                cam_preview::hide_preview_window();
-                                set_toast("手机 H.264 无线摄像头已关闭");
-                                continue;
-                            }
-                            if h264_dec.is_none() {
-                                h264_dec = MfH264Decoder::new(1280, 720);
-                                shm_writer = VCamShmWriter::create();
-                                cam_preview::show_preview_window();
-                                set_toast("手机 H.264 硬件零拷贝摄像头已连接 (直通虚拟相机)");
-                            }
-                            if let Some(dec) = h264_dec.as_mut() {
-                                if dec.decode_annex_b(&payload, &mut nv12_buf) {
-                                    let w = dec.width as usize;
-                                    let h = dec.height as usize;
-                                    if let Some(shm) = shm_writer.as_mut() {
-                                        nv12_to_yuy2(&nv12_buf, w, h, &mut yuy2_buf);
-                                        shm.write_yuy2_frame(dec.width, dec.height, 0, &yuy2_buf);
-                                    }
-                                    nv12_to_bgra(&nv12_buf, w, h, &mut bgra_buf);
-                                    cam_preview::push_preview_bgra(dec.width, dec.height, &bgra_buf);
-                                }
-                            }
-                        }
-                        TCP_NOTIFICATION => {
-                            let text = String::from_utf8_lossy(&payload).to_string();
-                            if let Some(a) = APP.get() {
-                                let hwnd = {
-                                    let mut g = a.lock().unwrap();
-                                    g.notifications.insert(0, format!("[手机通知] {}", text.replace('|', " · ")));
-                                    g.notifications.truncate(8);
-                                    g.toast = format!("收到手机通知: {}", text.replace('|', " - "));
-                                    g.hwnd
-                                };
-                                if hwnd != 0 { unsafe { InvalidateRect(hwnd as *mut c_void, null_mut(), 0); } }
-                            }
-                        }
-                        TCP_CLIPBOARD_SYNC => {
-                            let text = String::from_utf8_lossy(&payload).to_string();
-                            write_pc_clipboard(&text);
-                            set_toast(&format!("已同步手机剪贴板: {}", text.chars().take(36).collect::<String>()));
-                        }
-                        _ => {}
-                    }
-                }
-                alive.store(false, Ordering::Release);
-            });
-        }
-    });
-}
-
-fn spawn_udp_engine(audio_ring: Arc<AudioClockRing>) {
-    thread::spawn(move || {
-        let Ok(sock) = bind_udp_with_vpn_bypass("0.0.0.0:27200", Some(Ipv4Addr::new(192, 168, 137, 1))) else { return; };
-        let mut injector = SubPixelInjector::new();
-        let mut nalu_rx = NaluReassembler::new();
-        let mut shm_writer = VCamShmWriter::create();
-        let mut h264_dec = MfH264Decoder::new(1280, 720);
-        let mut nv12_buf = Vec::new();
-        let mut yuy2_buf = Vec::new();
-        let mut pkt = [0u8; 2048];
-
-        loop {
-            let Ok((n, _)) = sock.recv_from(&mut pkt) else { continue; };
-            let Some(hdr) = UdpHeader::decode(&pkt[..n]) else { continue; };
-            let payload = &pkt[UDP_HEADER_LEN..n];
-            match hdr.stream_id {
-                STREAM_HID_REVERSE => if let Some(ev) = ReverseHidEvent::decode(payload) { injector.handle_event(ev); },
-                STREAM_VIDEO_NALU => {
-                    if let (Some((annex_b, pts_us, _)), _) = nalu_rx.push_packet(&hdr, payload) {
-                        if let (Some(dec), Some(shm)) = (h264_dec.as_mut(), shm_writer.as_mut()) {
-                            if dec.decode_annex_b(&annex_b, &mut nv12_buf) {
-                                nv12_to_yuy2(&nv12_buf, dec.width as usize, dec.height as usize, &mut yuy2_buf);
-                                shm.write_yuy2_frame(dec.width, dec.height, pts_us, &yuy2_buf);
-                            }
-                        }
-                    }
-                }
-                STREAM_AUDIO_PCM => {
-                    let allow = APP.get().map(|a| a.lock().unwrap().phone_to_pc_audio).unwrap_or(true);
-                    if allow { audio_ring.push_pcm_le(payload, hdr.pts_us); }
-                }
-                _ => {}
-            }
-        }
-    });
-}
-
 fn handle_edge_drop(ev: EdgeDropEvent) {
     let Some(a) = APP.get() else { return; };
+    let slot_of = |side: EdgeSide| if side == EdgeSide::Left { 0 } else { 1 };
     match ev {
         EdgeDropEvent::Enter { side, file_path } => {
-            let port = if side == EdgeSide::Left { 27210 } else { 27211 };
-            set_toast("正在跨屏预传原片...");
-            if let Some(xfer) = start_drag_file_preupload(format!("127.0.0.1:{}", port), file_path) {
-                a.lock().unwrap().active_drag = Some(xfer);
+            let Some(session) = edgelink_pc::session_for_slot(slot_of(side)) else {
+                set_toast("该侧没有已连接的手机");
+                return;
+            };
+            set_toast("正在跨屏预传原片 (加密通道)...");
+            let sink: edgeflow_net::FrameSink = Box::new(move |t, p| session.send_blocking(t, p));
+            if let Some(xfer) = start_drag_file_preupload(sink, file_path) {
+                lock(a).active_drag = Some((slot_of(side), xfer));
             }
         }
         EdgeDropEvent::Drop { side, .. } => {
-            let port = if side == EdgeSide::Left { 27210 } else { 27211 };
-            let fid = a.lock().unwrap().active_drag.take().map(|d| d.file_id);
-            if let Some(id) = fid {
-                let _ = send_drag_commit_drop(&format!("127.0.0.1:{}", port), id, 540, 1200);
-                set_toast("原片已直投至手机相册第 1 格");
+            let drag = lock(a).active_drag.take();
+            if let Some((slot, xfer)) = drag {
+                if slot == slot_of(side) {
+                    if let Some(session) = edgelink_pc::session_for_slot(slot) {
+                        // Wait off the OLE drag thread until the last chunk is queued; the commit
+                        // then follows it on the same ordered, encrypted channel.
+                        thread::spawn(move || {
+                            let wait_start = std::time::Instant::now();
+                            while !xfer.done.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(120) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if xfer.done.load(Ordering::Acquire)
+                                && session.send_blocking(TCP_DRAG_FILE_COMMIT_DROP, drag_commit_payload(xfer.file_id, 540, 1200))
+                            {
+                                set_toast("原片已直投至手机相册第 1 格");
+                            } else {
+                                xfer.aborted.store(true, Ordering::Release);
+                                set_toast("原片传输失败");
+                            }
+                        });
+                    }
+                } else {
+                    xfer.aborted.store(true, Ordering::Release);
+                }
             }
         }
         EdgeDropEvent::Leave { .. } => {
-            if let Some(xfer) = a.lock().unwrap().active_drag.take() {
-                if !xfer.done.load(Ordering::Acquire) { xfer.aborted.store(true, Ordering::Release); }
+            if let Some((slot, xfer)) = lock(a).active_drag.take() {
+                if !xfer.done.load(Ordering::Acquire) {
+                    xfer.aborted.store(true, Ordering::Release);
+                } else if let Some(session) = edgelink_pc::session_for_slot(slot) {
+                    session.send_blocking(TCP_DRAG_FILE_ABORT, xfer.file_id.to_be_bytes().to_vec());
+                }
             }
         }
     }
@@ -689,10 +451,6 @@ fn s_y(y: i32, h: i32) -> i32 { (y * h + WIN_H / 2) / WIN_H }
 #[inline]
 fn sr(r: RECT, w: i32, h: i32) -> RECT {
     RECT { left: s_x(r.left, w), top: s_y(r.top, h), right: s_x(r.right, w), bottom: s_y(r.bottom, h) }
-}
-
-unsafe fn draw_round_box(hdc: *mut c_void, r: RECT, radius: i32, fill: u32, border: u32, bw: i32) {
-    ui_gdiplus::draw_aa_round_box(hdc, r.left, r.top, r.right, r.bottom, radius / 2, fill, border, bw);
 }
 
 unsafe fn draw_grad_card(
@@ -739,20 +497,20 @@ const DT_LEFT_VCENTER: u32 = 0x0004 | 0x0020; // DT_VCENTER | DT_SINGLELINE
 
 unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
     let app_arc = APP.get().unwrap();
-    let (tab, active, edge_on, cs_on, ph2pc, pc2ph, toast, l_ok, l_name, l_rtt, r_ok, r_name, r_rtt, pc_w, pc_h, notifs, l_sel, r_sel, l_tier, r_tier, sas_info, qr_overlay, has_pocketfs, hx, hy) = {
-        let g = app_arc.lock().unwrap();
-        let c = g.hook_ctx.lock().unwrap();
+    let (tab, active, edge_on, cs_on, ph2pc, pc2ph, toast, l_ok, l_name, l_rtt, r_ok, r_name, r_rtt, pc_w, pc_h, notifs, l_sel, r_sel, l_tier, r_tier, local_fp, qr_overlay, has_pocketfs, hx, hy) = {
+        let g = app_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
         let l_conn = c.topology.left_phone.connected || g.left_session.as_ref().map(|s| s.alive.load(Ordering::Acquire)).unwrap_or(false);
         let r_conn = c.topology.right_phone.connected || g.right_session.as_ref().map(|s| s.alive.load(Ordering::Acquire)).unwrap_or(false);
         (
-            g.tab, c.topology.active, c.enabled, g.center_stage_on, g.phone_to_pc_audio,
+            g.tab, c.topology.active, c.enabled, g.center_stage_on, g.phone_to_pc_audio.load(Ordering::Acquire),
             g.pc_to_phone_audio.load(Ordering::Acquire), g.toast.clone(),
             l_conn, g.left_name.clone(), g.left_rtt_ms,
             r_conn, g.right_name.clone(), g.right_rtt_ms,
             c.topology.pc_rect.width, c.topology.pc_rect.height, g.notifications.clone(),
             g.left_selected, g.right_selected,
             g.left_tier.clone(), g.right_tier.clone(),
-            g.pending_sas.as_ref().map(|p| (p.info.name.clone(), p.info.sas_code.clone())),
+            edgelink_pc::local_fingerprint(),
             g.qr_overlay.clone(),
             g.pocketfs_path.is_some(),
             g.hover_x, g.hover_y,
@@ -973,16 +731,14 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
                 DrawTextW(mem_dc, to_wide("联动挂载 Z: 盘").as_ptr(), -1, &mut rp, DT_CENTER_VCENTER);
             }
 
-            if let Some((ref dev_name, ref sas)) = sas_info {
-                let banner = RECT { left: 204, top: 422, right: 668, bottom: 460 };
+            {
+                // New phones are verified in a separate two-sided pairing dialog; show this PC's key
+                // fingerprint so users can cross-check it on the phone.
+                let banner = RECT { left: 204, top: 422, right: 824, bottom: 460 };
                 draw_grad_card(mem_dc, S(banner), R(11), rgb(24, 46, 86), rgb(18, 34, 66), rgb(56, 189, 248), 210, 1.2);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-                let mut rsas = S(RECT { left: banner.left + 14, top: banner.top, right: banner.right - 10, bottom: banner.bottom });
-                DrawTextW(mem_dc, to_wide(&format!("新设备 {} 配对码: {}", dev_name, sas)).as_ptr(), -1, &mut rsas, DT_LEFT_VCENTER);
-
-                draw_grad_card(mem_dc, S(RC_SAS_CONFIRM), R(11), rgb(22, 163, 74), rgb(16, 128, 58), rgb(74, 222, 128), 210, 1.1);
-                let mut rc_btn = S(RC_SAS_CONFIRM);
-                DrawTextW(mem_dc, to_wide("确认配对").as_ptr(), -1, &mut rc_btn, DT_CENTER_VCENTER);
+                SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(220, 232, 255));
+                let mut rfp = S(RECT { left: banner.left + 14, top: banner.top, right: banner.right - 10, bottom: banner.bottom });
+                DrawTextW(mem_dc, to_wide(&format!("🔒 新设备需双端输入一次性验证码 · 本机指纹 {}", local_fp)).as_ptr(), -1, &mut rfp, DT_LEFT_VCENTER);
             }
         }
         1 => {
@@ -1176,7 +932,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
             let x = raw_x * WIN_W / cr.right.max(1);
             let y = raw_y * WIN_H / cr.bottom.max(1);
             if let Some(a) = APP.get() {
-                let mut g = a.lock().unwrap();
+                let mut g = a.lock().unwrap_or_else(PoisonError::into_inner);
                 if (g.hover_x - x).abs() > 2 || (g.hover_y - y).abs() > 2 {
                     g.hover_x = x;
                     g.hover_y = y;
@@ -1193,9 +949,9 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
             let x = raw_x * WIN_W / cr.right.max(1);
             let y = raw_y * WIN_H / cr.bottom.max(1);
             if let Some(a) = APP.get() {
-                if a.lock().unwrap().qr_overlay.is_some() {
+                if a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay.is_some() {
                     if RC_QR_CLOSE.contains(x, y) {
-                        a.lock().unwrap().qr_overlay = None;
+                        a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = None;
                         InvalidateRect(hwnd, null_mut(), 0);
                     }
                     return 0;
@@ -1203,12 +959,12 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                 // Sidebar tab switch
                 for (id, _, rc) in NAV_TABS {
                     if rc.contains(x, y) {
-                        a.lock().unwrap().tab = id;
+                        a.lock().unwrap_or_else(PoisonError::into_inner).tab = id;
                         InvalidateRect(hwnd, null_mut(), 0);
                         return 0;
                     }
                 }
-                let cur_tab = a.lock().unwrap().tab;
+                let cur_tab = a.lock().unwrap_or_else(PoisonError::into_inner).tab;
                 match cur_tab {
                     0 => {
                         if RC_CARD_L.contains(x, y) {
@@ -1216,21 +972,24 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                         } else if RC_CARD_R.contains(x, y) {
                             toggle_device_selection(1);
                         } else if RC_T0_EDGE.contains(x, y) {
-                            let en = { let g = a.lock().unwrap(); let mut c = g.hook_ctx.lock().unwrap(); c.enabled = !c.enabled; c.enabled };
+                            let en = { let g = a.lock().unwrap_or_else(PoisonError::into_inner); let mut c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner); c.enabled = !c.enabled; c.enabled };
                             set_toast(if en { "边缘穿屏已开启 · 抵住边缘轻推即可穿越" } else { "边缘穿屏已暂停" });
                         } else if RC_T0_SYNC.contains(x, y) {
                             silent_sync_devices();
                         } else if RC_T0_SWAP.contains(x, y) {
                             {
-                                let mut guard_g = a.lock().unwrap();
+                                let mut guard_g = a.lock().unwrap_or_else(PoisonError::into_inner);
                                 let g = &mut *guard_g;
                                 std::mem::swap(&mut g.left_name, &mut g.right_name);
                                 std::mem::swap(&mut g.left_serial, &mut g.right_serial);
                                 std::mem::swap(&mut g.left_rtt_ms, &mut g.right_rtt_ms);
                                 std::mem::swap(&mut g.left_tier, &mut g.right_tier);
                                 std::mem::swap(&mut g.left_session, &mut g.right_session);
-                                std::mem::swap(&mut g.left_audio_target, &mut g.right_audio_target);
-                                let mut guard_c = g.hook_ctx.lock().unwrap();
+                                std::mem::swap(&mut g.left_session, &mut g.right_session);
+                                std::mem::swap(&mut g.left_serial, &mut g.right_serial);
+                                std::mem::swap(&mut g.left_ip, &mut g.right_ip);
+                                std::mem::swap(&mut g.left_tier, &mut g.right_tier);
+                                let mut guard_c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
                                 let c = &mut *guard_c;
                                 std::mem::swap(&mut c.topology.left_phone, &mut c.topology.right_phone);
                                 std::mem::swap(&mut c.left_conn, &mut c.right_conn);
@@ -1241,12 +1000,12 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             set_toast("已互换左右两侧手机位置");
                         } else if RC_T0_QR_L2.contains(x, y) {
                             let (qr_payload, _pass) = edgelink_pc::start_wireless_adb_qr_wizard();
-                            a.lock().unwrap().qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
+                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
                             InvalidateRect(hwnd, null_mut(), 0);
                         } else if RC_T0_HOTSPOT.contains(x, y) {
                             let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow".to_string());
                             let qr_payload = format!("WIFI:T:WPA;S:{}-Hotspot;P:edgeflow2026;;", pc_name);
-                            a.lock().unwrap().qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
+                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
                             thread::spawn(|| {
                                 let _ = Command::new("powershell")
                                     .args(["-NoProfile", "-Command", "$cp=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); if($cp){$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($cp); $null=$tm.StartTetheringAsync()}"])
@@ -1256,19 +1015,16 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             InvalidateRect(hwnd, null_mut(), 0);
                             set_toast("已尝试拉起 Windows 移动热点并生成直连二维码");
                         } else if RC_T0_POCKETFS.contains(x, y) {
-                            let p_opt = a.lock().unwrap().pocketfs_path.clone();
+                            let p_opt = a.lock().unwrap_or_else(PoisonError::into_inner).pocketfs_path.clone();
                             if let Some(p) = p_opt {
                                 thread::spawn(move || { let _ = Command::new(p).spawn(); });
-                                set_toast("已联动拉起 PocketFS (共享 %APPDATA%\\EdgeLink\\peers.json 信任库)");
+                                set_toast("已联动拉起 PocketFS");
                             }
-                        } else if RC_SAS_CONFIRM.contains(x, y) {
-                            let ring = a.lock().unwrap().audio_ring.clone();
-                            edgelink_pc::confirm_pending_sas(ring);
                         }
                     }
                     1 => {
                         if RC_T1_CS.contains(x, y) {
-                            let cs = { let mut g = a.lock().unwrap(); g.center_stage_on = !g.center_stage_on; g.center_stage_on };
+                            let cs = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.center_stage_on = !g.center_stage_on; g.center_stage_on };
                             send_cam_ctrl_all(format!("{{\"cmd\":\"center_stage\",\"enabled\":{}}}", cs));
                             set_toast(if cs { "Center Stage 智能跟拍已开启" } else { "Center Stage 智能跟拍已关闭" });
                         } else if RC_T1_LENS.contains(x, y) {
@@ -1287,10 +1043,10 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             cam_preview::show_preview_window();
                             set_toast("已打开摄像头实时画面窗口");
                         } else if RC_T1_PH2PC.contains(x, y) {
-                            let on = { let mut g = a.lock().unwrap(); g.phone_to_pc_audio = !g.phone_to_pc_audio; persist_config(&g); g.phone_to_pc_audio };
+                            let on = { let g = lock(a); let on = !g.phone_to_pc_audio.load(Ordering::Acquire); g.phone_to_pc_audio.store(on, Ordering::Release); persist_config(&g); on };
                             set_toast(if on { "已开启: 手机声音 → 电脑/耳机" } else { "已关闭: 手机声音 → 电脑/耳机" });
                         } else if RC_T1_PC2PH.contains(x, y) {
-                            let on = { let g = a.lock().unwrap(); let next = !g.pc_to_phone_audio.load(Ordering::Acquire); g.pc_to_phone_audio.store(next, Ordering::Release); persist_config(&g); next };
+                            let on = { let g = a.lock().unwrap_or_else(PoisonError::into_inner); let next = !g.pc_to_phone_audio.load(Ordering::Acquire); g.pc_to_phone_audio.store(next, Ordering::Release); persist_config(&g); next };
                             set_toast(if on { "已开启: 电脑声音 → 手机/耳机 (IMA-ADPCM 384kbps)" } else { "已关闭: 电脑声音 → 手机/耳机" });
                         } else if RC_T1_SEL_L.contains(x, y) {
                             toggle_device_selection(0);
@@ -1320,12 +1076,12 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             ShowWindow(hwnd, SW_HIDE);
                         } else if RC_T3_QR_L2.contains(x, y) {
                             let (qr_payload, _pass) = edgelink_pc::start_wireless_adb_qr_wizard();
-                            a.lock().unwrap().qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
+                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
                             InvalidateRect(hwnd, null_mut(), 0);
                         } else if RC_T3_HOTSPOT.contains(x, y) {
                             let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow".to_string());
                             let qr_payload = format!("WIFI:T:WPA;S:{}-Hotspot;P:edgeflow2026;;", pc_name);
-                            a.lock().unwrap().qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
+                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
                             thread::spawn(|| {
                                 let _ = Command::new("powershell")
                                     .args(["-NoProfile", "-Command", "$cp=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); if($cp){$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($cp); $null=$tm.StartTetheringAsync()}"])
@@ -1335,7 +1091,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             InvalidateRect(hwnd, null_mut(), 0);
                             set_toast("已尝试拉起 Windows 移动热点并生成直连二维码");
                         } else if RC_T3_POCKETFS.contains(x, y) {
-                            let p_opt = a.lock().unwrap().pocketfs_path.clone();
+                            let p_opt = a.lock().unwrap_or_else(PoisonError::into_inner).pocketfs_path.clone();
                             if let Some(p) = p_opt {
                                 thread::spawn(move || {
                                     let _ = Command::new(p).spawn();
@@ -1379,34 +1135,14 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn launch_edge_ui() {
-    let candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ];
-    let exe = candidates.iter().find(|p| std::path::Path::new(p).exists()).copied().unwrap_or("msedge.exe");
-    let profile = std::env::temp_dir().join("edgeflow_edge_profile");
-    let _ = Command::new(exe)
-        .args([
-            "--app=http://127.0.0.1:27280",
-            "--window-size=960,640",
-            &format!("--user-data-dir={}", profile.display()),
-        ])
-        .spawn();
-}
-
 fn send_cam_ctrl_all(cmd_json: String) {
     edgelink_pc::send_to_selected_sessions(TCP_CAM_CTRL, cmd_json.as_bytes());
-    thread::spawn(move || {
-        let _ = send_cam_ctrl_json("127.0.0.1:27210", &cmd_json);
-        let _ = send_cam_ctrl_json("127.0.0.1:27211", &cmd_json);
-    });
 }
 
 fn toggle_device_selection(slot: u8) {
     let Some(a) = APP.get() else { return; };
     let msg = {
-        let mut g = a.lock().unwrap();
+        let mut g = a.lock().unwrap_or_else(PoisonError::into_inner);
         if slot == 0 {
             if g.left_selected && !g.right_selected {
                 // Keep at least one device selected
@@ -1440,27 +1176,26 @@ fn selection_summary(g: &AppState) -> String {
     }
 }
 
+/// Rebuilds the PC -> phone audio sinks from the selected, connected sessions.
 fn refresh_primary_audio_target(g: &AppState) {
-    let mut targets = g.pc_audio_targets.lock().unwrap();
-    targets.clear();
+    let mut sinks = lock(&g.pc_audio_sinks);
+    sinks.clear();
     if g.left_selected {
-        if let Some(ref d) = g.left_audio_target {
-            targets.push(d.clone());
+        if let Some(s) = g.left_session.as_ref().filter(|s| s.is_alive()) {
+            sinks.push(s.audio_sink());
         }
     }
     if g.right_selected {
-        if let Some(ref d) = g.right_audio_target {
-            if !targets.contains(d) {
-                targets.push(d.clone());
-            }
+        if let Some(s) = g.right_session.as_ref().filter(|s| s.is_alive()) {
+            sinks.push(s.audio_sink());
         }
     }
 }
 
 fn build_state_json() -> String {
     let Some(a) = APP.get() else { return "{}".to_string(); };
-    let g = a.lock().unwrap();
-    let c = g.hook_ctx.lock().unwrap();
+    let g = a.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
     let active = match c.topology.active {
         ActiveScreen::LeftPhone => "left",
         ActiveScreen::RightPhone => "right",
@@ -1469,7 +1204,7 @@ fn build_state_json() -> String {
     let primary = if g.left_selected && g.right_selected { "both" } else if g.right_selected { "right" } else { "left" };
     let notifs_json: Vec<String> = g.notifications.iter().map(|n| format!("\"{}\"", json_escape(n))).collect();
     format!(
-        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"notifs\":[{}]}}",
+        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"fingerprint\":\"{}\",\"notifs\":[{}]}}",
         c.topology.left_phone.connected,
         json_escape(&g.left_name),
         g.left_rtt_ms,
@@ -1483,12 +1218,14 @@ fn build_state_json() -> String {
         g.left_selected,
         g.right_selected,
         c.enabled,
-        g.phone_to_pc_audio,
+        g.phone_to_pc_audio.load(Ordering::Acquire),
         g.pc_to_phone_audio.load(Ordering::Acquire),
         g.pc_audio_pkts.load(Ordering::Relaxed),
         web_ui::cam_hub().is_streaming(),
         g.cam_rot,
         json_escape(&g.toast),
+        g.always_verify,
+        json_escape(&edgelink_pc::local_fingerprint()),
         notifs_json.join(","),
     )
 }
@@ -1497,18 +1234,21 @@ fn handle_web_action(cmd: &str) -> String {
     let Some(a) = APP.get() else { return "{\"ok\":false}".to_string(); };
     match cmd {
         "toggle_edge" => {
-            let en = { let g = a.lock().unwrap(); let mut c = g.hook_ctx.lock().unwrap(); c.enabled = !c.enabled; c.enabled };
+            let en = { let g = a.lock().unwrap_or_else(PoisonError::into_inner); let mut c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner); c.enabled = !c.enabled; c.enabled };
             set_toast(if en { "边缘穿屏已开启 · 抵住边缘轻推即可穿越" } else { "边缘穿屏已暂停" });
         }
         "sync" => silent_sync_devices(),
         "swap" => {
             {
-                let mut guard_g = a.lock().unwrap();
+                let mut guard_g = a.lock().unwrap_or_else(PoisonError::into_inner);
                 let g = &mut *guard_g;
                 std::mem::swap(&mut g.left_name, &mut g.right_name);
                 std::mem::swap(&mut g.left_rtt_ms, &mut g.right_rtt_ms);
-                std::mem::swap(&mut g.left_audio_target, &mut g.right_audio_target);
-                let mut guard_c = g.hook_ctx.lock().unwrap();
+                std::mem::swap(&mut g.left_session, &mut g.right_session);
+                                std::mem::swap(&mut g.left_serial, &mut g.right_serial);
+                                std::mem::swap(&mut g.left_ip, &mut g.right_ip);
+                                std::mem::swap(&mut g.left_tier, &mut g.right_tier);
+                let mut guard_c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
                 let c = &mut *guard_c;
                 std::mem::swap(&mut c.topology.left_phone, &mut c.topology.right_phone);
                 std::mem::swap(&mut c.left_conn, &mut c.right_conn);
@@ -1524,21 +1264,21 @@ fn handle_web_action(cmd: &str) -> String {
             set_toast("已发送前/后置摄像头切换指令");
         }
         "rotate" => {
-            let q = { let mut g = a.lock().unwrap(); g.cam_rot = (g.cam_rot + 1) % 4; g.cam_rot };
+            let q = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.cam_rot = (g.cam_rot + 1) % 4; g.cam_rot };
             set_toast(&format!("已旋转摄像头画面至 {}°", (q as u32) * 90));
         }
         "zoom_in" => {
-            let z = { let mut g = a.lock().unwrap(); g.zoom_level = (g.zoom_level + 0.5).min(5.0); g.zoom_level };
+            let z = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.zoom_level = (g.zoom_level + 0.5).min(5.0); g.zoom_level };
             send_cam_ctrl_all(format!("{{\"cmd\":\"zoom\",\"ratio\":{:.2}}}", z));
             set_toast(&format!("摄像头变焦倍率 {:.1}x", z));
         }
         "zoom_out" => {
-            let z = { let mut g = a.lock().unwrap(); g.zoom_level = (g.zoom_level - 0.5).max(0.6); g.zoom_level };
+            let z = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.zoom_level = (g.zoom_level - 0.5).max(0.6); g.zoom_level };
             send_cam_ctrl_all(format!("{{\"cmd\":\"zoom\",\"ratio\":{:.2}}}", z));
             set_toast(&format!("摄像头变焦倍率 {:.1}x", z));
         }
         "torch" => {
-            let on = { let mut g = a.lock().unwrap(); g.torch_on = !g.torch_on; g.torch_on };
+            let on = { let mut g = a.lock().unwrap_or_else(PoisonError::into_inner); g.torch_on = !g.torch_on; g.torch_on };
             send_cam_ctrl_all(format!("{{\"cmd\":\"torch\",\"enabled\":{}}}", on));
             set_toast(if on { "已开启手机补光灯" } else { "已关闭手机补光灯" });
         }
@@ -1550,28 +1290,34 @@ fn handle_web_action(cmd: &str) -> String {
             set_toast("已注册虚拟摄像头 EdgeFlow Wireless Camera");
         }
         "toggle_ph2pc" => {
-            let on = { let mut g = a.lock().unwrap(); g.phone_to_pc_audio = !g.phone_to_pc_audio; g.phone_to_pc_audio };
+            let on = { let g = lock(a); let on = !g.phone_to_pc_audio.load(Ordering::Acquire); g.phone_to_pc_audio.store(on, Ordering::Release); persist_config(&g); on };
             set_toast(if on { "已开启: 手机声音 → 电脑/耳机" } else { "已关闭: 手机声音 → 电脑/耳机" });
         }
         "toggle_pc2ph" => {
-            let on = { let g = a.lock().unwrap(); let next = !g.pc_to_phone_audio.load(Ordering::Acquire); g.pc_to_phone_audio.store(next, Ordering::Release); next };
+            let on = { let g = a.lock().unwrap_or_else(PoisonError::into_inner); let next = !g.pc_to_phone_audio.load(Ordering::Acquire); g.pc_to_phone_audio.store(next, Ordering::Release); next };
             set_toast(if on { "已开启: 电脑声音 → 手机喇叭" } else { "已关闭: 电脑声音 → 手机喇叭" });
         }
+        "toggle_always_verify" => {
+            let on = { let mut g = lock(a); g.always_verify = !g.always_verify; persist_config(&g); g.always_verify };
+            set_toast(if on { "已开启：每次连接都需双端输入验证码" } else { "已关闭：受信任设备自动重连" });
+        }
+        "forget_left" | "forget_right" => {
+            let id = { let g = lock(a); if cmd == "forget_left" { g.left_serial.clone() } else { g.right_serial.clone() } };
+            if !id.is_empty() && edgelink_pc::forget_device(&id) {
+                set_toast("已移除设备信任，下次连接需重新双端验证");
+            } else {
+                set_toast("该位置没有受信任的设备");
+            }
+        }
         "send_notif" => {
-            thread::spawn(|| {
-                let _ = send_notification_to_phone("127.0.0.1:27210", "EdgeFlow 电脑通知", "双端消息通知互通已连接！");
-                let _ = send_notification_to_phone("127.0.0.1:27211", "EdgeFlow 电脑通知", "双端消息通知互通已连接！");
-            });
-            set_toast("已发送测试通知到手机状态栏");
+            let n = edgelink_pc::send_to_selected_sessions(TCP_NOTIFICATION, "EdgeFlow 电脑通知|双端消息通知互通已连接！".as_bytes());
+            set_toast(if n > 0 { "已发送测试通知到手机状态栏" } else { "没有已连接的手机" });
         }
         "sync_clip" => {
             if let Some(txt) = read_pc_clipboard() {
                 let preview: String = txt.chars().take(28).collect();
-                thread::spawn(move || {
-                    let _ = send_clipboard_to_phone("127.0.0.1:27210", &txt);
-                    let _ = send_clipboard_to_phone("127.0.0.1:27211", &txt);
-                });
-                set_toast(&format!("已同步电脑剪贴板到手机: {}", preview));
+                let n = edgelink_pc::send_to_selected_sessions(TCP_CLIPBOARD_SYNC, txt.as_bytes());
+                set_toast(&if n > 0 { format!("已同步电脑剪贴板到手机: {}", preview) } else { "没有已连接的手机".to_string() });
             } else {
                 set_toast("电脑剪贴板为空");
             }
@@ -1591,9 +1337,9 @@ fn main() {
     spawn_wasapi_mixer(left_ring.clone(), right_ring);
 
     let pc_to_phone_audio = Arc::new(AtomicBool::new(saved_cfg.pc_to_phone_audio));
-    let pc_audio_targets = Arc::new(Mutex::new(Vec::new()));
+    let pc_audio_sinks: Arc<Mutex<Vec<AudioSink>>> = Arc::new(Mutex::new(Vec::new()));
     let pc_audio_pkts = Arc::new(AtomicU64::new(0));
-    spawn_wasapi_loopback_to_phone(pc_to_phone_audio.clone(), pc_audio_targets.clone(), pc_audio_pkts.clone());
+    spawn_wasapi_loopback_to_phone(pc_to_phone_audio.clone(), pc_audio_sinks.clone(), pc_audio_pkts.clone());
 
     let hook_ctx = Arc::new(Mutex::new(HookContext::new(TopologyStateMachine::new(pc_rect))));
     init_hook_context(hook_ctx.clone());
@@ -1601,18 +1347,19 @@ fn main() {
 
     let pocketfs_path = detect_pocketfs_path(&config::app_root());
     let app_state = Arc::new(Mutex::new(AppState {
-        hwnd: 0, tab: 0, hover: 0, hover_x: -1, hover_y: -1, hook_ctx,
+        hwnd: 0, tab: 0, hover_x: -1, hover_y: -1, hook_ctx,
         left_name: "左侧设备".to_string(), right_name: "右侧设备".to_string(),
         left_serial: saved_cfg.left_serial, right_serial: saved_cfg.right_serial,
-        left_ip: String::new(),
+        left_ip: String::new(), right_ip: String::new(),
         left_rtt_ms: 0.0, right_rtt_ms: 0.0,
         left_tier: "L0".to_string(), right_tier: "L0".to_string(),
         left_session: None, right_session: None,
-        pending_sas: None, qr_overlay: None,
+        qr_overlay: None,
         audio_ring: left_ring.clone(), pocketfs_path,
         center_stage_on: true,
-        phone_to_pc_audio: saved_cfg.phone_to_pc_audio,
-        pc_to_phone_audio, pc_audio_targets, pc_audio_pkts, left_audio_target: None, right_audio_target: None,
+        phone_to_pc_audio: Arc::new(AtomicBool::new(saved_cfg.phone_to_pc_audio)),
+        pc_to_phone_audio, pc_audio_sinks, pc_audio_pkts,
+        always_verify: saved_cfg.always_verify,
         left_selected: saved_cfg.left_selected, right_selected: saved_cfg.right_selected,
         notifications: Vec::new(),
         toast: "正在自动发现并连接设备...".to_string(), active_drag: None,
@@ -1620,10 +1367,8 @@ fn main() {
     }));
     let _ = APP.set(app_state.clone());
 
-    spawn_udp_engine(left_ring);
-    discovery::spawn_lan_discovery_beacon();
+    edgelink_pc::spawn_reconnect_supervisor(left_ring);
     cam_preview::init_preview_window();
-    spawn_notif_and_clip_server();
     spawn_edge_drop_strips(pc_rect, Arc::new(handle_edge_drop));
     web_ui::spawn_web_ui_server(Arc::new(build_state_json), Arc::new(handle_web_action));
 
@@ -1649,7 +1394,7 @@ fn main() {
         );
         let dark: u32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
-        app_state.lock().unwrap().hwnd = hwnd as usize;
+        app_state.lock().unwrap_or_else(PoisonError::into_inner).hwnd = hwnd as usize;
         SetTimer(hwnd, 1, 300, null_mut());
 
         let mut tip = [0u16; 128];

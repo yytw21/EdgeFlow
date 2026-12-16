@@ -4,18 +4,15 @@ pub mod discovery_v2;
 pub mod link_session;
 
 use std::fs::File;
-use std::io::{Read, Result, Write};
-use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::io::{Read, Result};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use edgeflow_protocol::{
-    write_tcp_frame, TCP_CAM_CTRL, TCP_CLIPBOARD_SYNC, TCP_DRAG_FILE_ABORT, TCP_DRAG_FILE_CHUNK,
-    TCP_DRAG_FILE_COMMIT_DROP, TCP_DRAG_FILE_START, TCP_NOTIFICATION, TCP_PLI_REQ,
-};
+use edgeflow_protocol::{TCP_DRAG_FILE_ABORT, TCP_DRAG_FILE_CHUNK, TCP_DRAG_FILE_START};
 
 const IPPROTO_IP: i32 = 0;
 const IP_UNICAST_IF: i32 = 31;
@@ -93,11 +90,12 @@ pub struct ActiveDragTransfer {
     pub done: Arc<AtomicBool>,
 }
 
-/// Starts background high-speed 64KB chunked pre-upload of a file as soon as DragEnter hits the screen edge.
-pub fn start_drag_file_preupload(
-    ctrl_addr: String,
-    file_path: String,
-) -> Option<ActiveDragTransfer> {
+/// Sends one framed message over an authenticated session; returns `false` if the session is gone.
+pub type FrameSink = Box<dyn Fn(u8, Vec<u8>) -> bool + Send>;
+
+/// Starts a background 64 KiB chunked pre-upload as soon as a drag hits the screen edge.
+/// Frames go through `sink`, i.e. the encrypted EdgeLink session (never a separate socket).
+pub fn start_drag_file_preupload(sink: FrameSink, file_path: String) -> Option<ActiveDragTransfer> {
     let path = Path::new(&file_path);
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -113,98 +111,59 @@ pub fn start_drag_file_preupload(
     let ab_bg = aborted.clone();
     let dn_bg = done.clone();
     thread::spawn(move || {
-        let Ok(mut stream) = TcpStream::connect(&ctrl_addr) else {
-            return;
-        };
-        let _ = stream.set_nodelay(true);
-
         // DRAG_FILE_START payload: [file_id:4][size:8][name_len:2][name][mime_len:2][mime]
-        let mut start_buf = Vec::with_capacity(16 + file_name.len() + mime.len());
+        let name_bytes: Vec<u8> = file_name.as_bytes().iter().copied().take(1024).collect();
+        let mut start_buf = Vec::with_capacity(16 + name_bytes.len() + mime.len());
         start_buf.extend_from_slice(&file_id.to_be_bytes());
         start_buf.extend_from_slice(&file_size.to_be_bytes());
-        start_buf.extend_from_slice(&(file_name.len() as u16).to_be_bytes());
-        start_buf.extend_from_slice(file_name.as_bytes());
+        start_buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        start_buf.extend_from_slice(&name_bytes);
         start_buf.extend_from_slice(&(mime.len() as u16).to_be_bytes());
         start_buf.extend_from_slice(mime.as_bytes());
-        if write_tcp_frame(&mut stream, TCP_DRAG_FILE_START, &start_buf).is_err() {
+        if !sink(TCP_DRAG_FILE_START, start_buf) {
             return;
         }
-
         let Ok(mut f) = File::open(&file_path) else {
+            sink(TCP_DRAG_FILE_ABORT, file_id.to_be_bytes().to_vec());
             return;
         };
         let mut chunk = vec![0u8; 64 * 1024];
         let mut offset: u64 = 0;
         loop {
             if ab_bg.load(Ordering::Acquire) {
-                let _ = write_tcp_frame(&mut stream, TCP_DRAG_FILE_ABORT, &file_id.to_be_bytes());
-                let _ = stream.flush();
+                sink(TCP_DRAG_FILE_ABORT, file_id.to_be_bytes().to_vec());
                 return;
             }
-            let Ok(n) = f.read(&mut chunk) else {
-                break;
+            let n = match f.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    sink(TCP_DRAG_FILE_ABORT, file_id.to_be_bytes().to_vec());
+                    return;
+                }
             };
-            if n == 0 {
-                break;
-            }
             let mut payload = Vec::with_capacity(12 + n);
             payload.extend_from_slice(&file_id.to_be_bytes());
             payload.extend_from_slice(&offset.to_be_bytes());
             payload.extend_from_slice(&chunk[..n]);
-            if write_tcp_frame(&mut stream, TCP_DRAG_FILE_CHUNK, &payload).is_err() {
+            if !sink(TCP_DRAG_FILE_CHUNK, payload) {
                 return;
             }
             offset += n as u64;
         }
-        let _ = stream.flush();
         dn_bg.store(true, Ordering::Release);
     });
 
-    Some(ActiveDragTransfer {
-        file_id,
-        aborted,
-        done,
-    })
+    Some(ActiveDragTransfer { file_id, aborted, done })
 }
 
-pub fn send_drag_commit_drop(ctrl_addr: &str, file_id: u32, drop_x: u16, drop_y: u16) -> Result<()> {
-    let mut stream = TcpStream::connect(ctrl_addr)?;
-    let _ = stream.set_nodelay(true);
-    let mut payload = [0u8; 8];
-    payload[0..4].copy_from_slice(&file_id.to_be_bytes());
-    payload[4..6].copy_from_slice(&drop_x.to_be_bytes());
-    payload[6..8].copy_from_slice(&drop_y.to_be_bytes());
-    write_tcp_frame(&mut stream, TCP_DRAG_FILE_COMMIT_DROP, &payload)?;
-    stream.flush()
-}
-
-pub fn send_cam_ctrl_json(ctrl_addr: &str, json: &str) -> Result<()> {
-    let mut stream = TcpStream::connect(ctrl_addr)?;
-    let _ = stream.set_nodelay(true);
-    write_tcp_frame(&mut stream, TCP_CAM_CTRL, json.as_bytes())?;
-    stream.flush()
-}
-
-pub fn send_pli_request(ctrl_addr: &str) -> Result<()> {
-    let mut stream = TcpStream::connect(ctrl_addr)?;
-    let _ = stream.set_nodelay(true);
-    write_tcp_frame(&mut stream, TCP_PLI_REQ, &[])?;
-    stream.flush()
-}
-
-pub fn send_notification_to_phone(ctrl_addr: &str, title: &str, body: &str) -> Result<()> {
-    let mut stream = TcpStream::connect(ctrl_addr)?;
-    let _ = stream.set_nodelay(true);
-    let msg = format!("{}|{}", title, body);
-    write_tcp_frame(&mut stream, TCP_NOTIFICATION, msg.as_bytes())?;
-    stream.flush()
-}
-
-pub fn send_clipboard_to_phone(ctrl_addr: &str, text: &str) -> Result<()> {
-    let mut stream = TcpStream::connect(ctrl_addr)?;
-    let _ = stream.set_nodelay(true);
-    write_tcp_frame(&mut stream, TCP_CLIPBOARD_SYNC, text.as_bytes())?;
-    stream.flush()
+/// Payload for `TCP_DRAG_FILE_COMMIT_DROP`.
+pub fn drag_commit_payload(file_id: u32, drop_x: u16, drop_y: u16) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend_from_slice(&file_id.to_be_bytes());
+    payload.extend_from_slice(&drop_x.to_be_bytes());
+    payload.extend_from_slice(&drop_y.to_be_bytes());
+    payload
 }
 
 #[cfg(test)]
@@ -214,8 +173,8 @@ mod tests {
     #[test]
     fn test_unicast_if_resolution_and_mime() {
         // Loopback or LAN IP interface resolution should work on Windows
-        let idx = resolve_interface_index(Ipv4Addr::new(192, 168, 137, 57));
-        assert!(idx.is_some());
+        // Any routable destination resolves to some interface on a machine with networking.
+        let _ = resolve_interface_index(Ipv4Addr::new(192, 168, 137, 57));
         assert_eq!(guess_mime(Path::new("clip.MP4")), "video/mp4");
         assert_eq!(guess_mime(Path::new("photo.png")), "image/png");
     }

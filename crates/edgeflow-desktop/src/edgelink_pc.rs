@@ -1,445 +1,570 @@
-//! EdgeLink v2 PC-Side Orchestrator:
-//! - 4-Channel Zero-ADB Discovery & Reversed TCP (:27210) ChaCha20 Session
-//! - Reversed UDP (:27212) Stateful Firewall Hole-Punching
-//! - 6-Digit SAS Pairing & Shared Trust Vault (%APPDATA%\EdgeLink\peers.json)
-//! - L0 / L1 / L2 Adaptive Forward HID Routing + Anti-Lockout Watchdog
-//! - Wireless ADB QR Pairing + WRITE_SECURE_SETTINGS Auto-Revive
+//! EdgeLink/3 PC-side orchestrator:
+//! - discovery + authenticated handshake with each phone (TCP :27210)
+//! - two-sided one-time-code pairing dialog for phones that are not yet trusted
+//! - per-slot session: encrypted TCP control channel + AES-GCM UDP media/HID plane
+//! - background auto-reconnect for trusted phones, anti-lockout watchdog
+//! - L0 / L1 / L2 forward-HID routing; L2 daemon reached only through an ADB forward (loopback)
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use edgeflow_hid_pc::forward::{ActiveScreen, DeviceConn, PhoneDisplay};
+use edgeflow_hid_pc::forward::{ActiveScreen, DeviceConn, HookContext, PhoneDisplay};
 use edgeflow_hid_pc::reverse::SubPixelInjector;
-use edgeflow_media_pc::audio::AudioClockRing;
-use edgeflow_media_pc::video::{nv12_to_bgra, nv12_to_yuy2, MfH264Decoder, NaluReassembler, VCamShmWriter};
-use edgeflow_net::discovery_v2::{discover_edgelink_peers, query_mdns_service};
-use edgeflow_net::link_session::{
-    confirm_sas_pairing, connect_and_handshake, EncryptedTcpReader, EncryptedTcpWriter,
-    HandshakeOutcome, PhoneHelloInfo,
-};
+use edgeflow_media_pc::audio::{AudioClockRing, AudioSink};
+use edgeflow_media_pc::video::{nv12_to_bgra, nv12_to_yuy2, MfH264Decoder, VCamShmWriter};
 use edgeflow_net::bind_udp_with_vpn_bypass;
-use edgeflow_protocol::edgelink::{EdgeLinkPeer, EdgeLinkVault, EDGEFLOW_UDP_PORT};
+use edgeflow_net::discovery_v2::{discover_edgelink_peers, query_mdns_service};
+use edgeflow_net::link_session::{connect_and_handshake, HandshakeOutcome, SecureSession};
+use edgeflow_protocol::edgelink::EDGEFLOW_UDP_PORT;
+use edgeflow_protocol::secure::{random_below, UdpSealer};
+use edgeflow_protocol::trust::TrustStore;
 use edgeflow_protocol::{
-    ReverseHidEvent, UdpHeader, STREAM_AUDIO_PCM, STREAM_HID_REVERSE, STREAM_UDP_HELLO,
-    STREAM_VIDEO_NALU, TCP_ADB_PORT_REPORT, TCP_CAM_ROTATE, TCP_CLIPBOARD_SYNC, TCP_HID_REVERSE,
-    TCP_KEY_IME_STATE, TCP_L1_HID_INPUT, TCP_NOTIFICATION, TCP_PING, TCP_PONG, TCP_TIER_UPDATE,
-    TCP_VIDEO_JPEG, TCP_VIDEO_NALU, UDP_HEADER_LEN, UDP_MAGIC,
+    ReverseHidEvent, STREAM_AUDIO_PCM, STREAM_HID_REVERSE, STREAM_UDP_HELLO, TCP_ADB_PORT_REPORT,
+    TCP_CAM_ROTATE, TCP_CLIPBOARD_SYNC, TCP_HID_REVERSE, TCP_KEY_IME_STATE, TCP_L1_HID_INPUT,
+    TCP_NOTIFICATION, TCP_PING, TCP_PONG, TCP_TIER_UPDATE, TCP_VIDEO_JPEG, TCP_VIDEO_NALU,
 };
 
 use crate::{
-    cam_preview, config, connect_daemon, persist_config, query_windows_key_ime_state,
+    cam_preview, config, connect_daemon, pair_dialog, persist_config, query_windows_key_ime_state,
     refresh_primary_audio_target, set_toast, web_ui, write_pc_clipboard, APP, CREATE_NO_WINDOW,
 };
 
-pub struct PendingSasPairing {
-    pub slot: usize,
-    pub ip: Ipv4Addr,
-    pub info: PhoneHelloInfo,
-    pub stream: TcpStream,
+/// Heartbeat silence after which the cursor is forced back to the PC.
+const WATCHDOG_STALE_MS: u64 = 2800;
+/// Background reconnect period for trusted phones.
+const RECONNECT_PERIOD: Duration = Duration::from_secs(4);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn trust() -> &'static Mutex<TrustStore> {
+    static TRUST: OnceLock<Mutex<TrustStore>> = OnceLock::new();
+    TRUST.get_or_init(|| Mutex::new(TrustStore::load()))
+}
+
+/// Device ids that currently have a handshake or pairing dialog in flight.
+fn in_flight() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Live session with one phone, stored in `AppState::{left,right}_session`.
 #[derive(Clone)]
 pub struct SlotSessionHandle {
     pub ip: Ipv4Addr,
     pub device_id: String,
-    pub tier: String,
     pub tx: SyncSender<(u8, Vec<u8>)>,
     pub alive: Arc<AtomicBool>,
+    control: Arc<TcpStream>,
+    udp_sock: Arc<UdpSocket>,
+    udp_tx: Arc<UdpSealer>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+impl SlotSessionHandle {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Tears the session down; every worker thread notices and exits.
+    pub fn close(&self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.control.shutdown(Shutdown::Both);
+    }
+
+    /// Encrypted PC -> phone UDP audio sink (IMA-ADPCM packets from the loopback capturer).
+    pub fn audio_sink(&self) -> AudioSink {
+        let sock = self.udp_sock.clone();
+        let sealer = self.udp_tx.clone();
+        let alive = self.alive.clone();
+        let dest = SocketAddr::new(IpAddr::V4(self.ip), EDGEFLOW_UDP_PORT);
+        Arc::new(move |pkt: &[u8], pts_us: u64| {
+            if !alive.load(Ordering::Acquire) {
+                return false;
+            }
+            match sealer.seal(STREAM_AUDIO_PCM, 0, pts_us, pkt) {
+                Some(datagram) => sock.send_to(&datagram, dest).is_ok(),
+                None => false,
+            }
+        })
+    }
+
+    /// Queues a control message; blocks (with back-pressure) for bulk transfers.
+    pub fn send_blocking(&self, msg_type: u8, payload: Vec<u8>) -> bool {
+        self.is_alive() && self.tx.send((msg_type, payload)).is_ok()
+    }
 }
 
-pub fn sync_edgelink_v2(audio_ring: Arc<AudioClockRing>) {
+/// Discovers phones and connects to them.
+///
+/// `interactive = true` (user clicked 「同步设备」 or app start) also handshakes with unknown
+/// phones and opens the pairing dialog; background reconnects only touch trusted phones.
+pub fn connect_peers(audio_ring: Arc<AudioClockRing>, interactive: bool) {
     thread::spawn(move || {
-        set_toast("EdgeLink v2 正在免 ADB 自动发现手机设备...");
-        let mut vault = EdgeLinkVault::load();
-        let peers = discover_edgelink_peers(&vault, Duration::from_millis(650));
-
+        if interactive {
+            set_toast("正在发现局域网内的 EdgeFlow 手机...");
+        }
+        let known_ips = lock(trust()).known_ips();
+        let peers = discover_edgelink_peers(&known_ips, Duration::from_millis(650));
         if peers.is_empty() {
-            set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点");
+            if interactive {
+                set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点");
+            }
             return;
         }
-
-        let (saved_left, saved_right) = APP
-            .get()
-            .map(|a| {
-                let g = a.lock().unwrap();
-                (g.left_serial.clone(), g.right_serial.clone())
-            })
-            .unwrap_or_default();
-
-        let mut sorted = peers;
-        sorted.sort_by_key(|p| {
-            if !saved_left.is_empty() && (p.reply.device_id == saved_left || p.reply.name == saved_left) {
-                0
-            } else if !saved_right.is_empty() && (p.reply.device_id == saved_right || p.reply.name == saved_right) {
-                2
-            } else {
-                1
-            }
-        });
-
+        let always_verify = APP.get().map(|a| lock(a).always_verify).unwrap_or(false);
         let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow-PC".to_string());
-        let mut connected_count = 0usize;
 
-        for (idx, peer) in sorted.iter().take(2).enumerate() {
-            let slot = if sorted.len() == 1
-                && !saved_right.is_empty()
-                && (peer.reply.device_id == saved_right || peer.reply.name == saved_right)
-            {
-                1
-            } else {
-                idx
-            };
-
-            let ctrl_addr = SocketAddr::new(IpAddr::V4(peer.ip), peer.reply.edgeflow_ctrl_port);
-            match connect_and_handshake(ctrl_addr, &pc_name, &vault) {
-                Ok(HandshakeOutcome::Authenticated { info, writer, reader }) => {
-                    connected_count += 1;
-                    let mut v_peer = EdgeLinkPeer {
-                        device_id: info.device_id.clone(),
-                        name: info.name.clone(),
-                        pubkey: info.pubkey_hex.clone(),
-                        shared_key_hex: String::new(),
-                        last_known_ips: vec![peer.ip.to_string()],
-                        pocketfs_port: peer.reply.pocketfs_port,
-                        edgeflow_ctrl_port: peer.reply.edgeflow_ctrl_port,
-                        edgeflow_udp_port: peer.reply.edgeflow_udp_port,
-                        hid_tier: info.hid_tier.clone(),
-                        last_seen_ms: now_ms(),
-                    };
-                    if let Some(existing) = vault.find_peer(&info.device_id) {
-                        v_peer.shared_key_hex = existing.shared_key_hex.clone();
-                    }
-                    vault.upsert_peer(v_peer);
-                    vault.save();
-                    activate_authenticated_slot(slot, peer.ip, info, writer, reader, audio_ring.clone());
-                }
-                Ok(HandshakeOutcome::NeedsSasConfirm { info, stream }) => {
-                    let sas = info.sas_code.clone();
-                    let name = info.name.clone();
-                    if let Some(a) = APP.get() {
-                        let mut g = a.lock().unwrap();
-                        g.pending_sas = Some(PendingSasPairing {
-                            slot,
-                            ip: peer.ip,
-                            info,
-                            stream,
-                        });
-                    }
-                    set_toast(&format!("发现新设备 {} · 配对码: {} · 请点击「确认配对」", name, sas));
-                }
-                Err(_) => {}
+        for peer in peers {
+            let device_id = peer.reply.device_id.clone();
+            let trusted = lock(trust()).find_by_device_id(&device_id).is_some();
+            if !interactive && !trusted {
+                continue;
             }
-        }
-
-        if connected_count > 0 {
-            set_toast(&format!(
-                "EdgeLink v2 已免 ADB 直连 {} 台手机 · 边缘穿屏/音视频/反控已就绪",
-                connected_count
-            ));
+            if slot_of_live_device(&device_id).is_some() {
+                continue;
+            }
+            if !lock(in_flight()).insert(device_id.clone()) {
+                continue;
+            }
+            let ring = audio_ring.clone();
+            let pc_name = pc_name.clone();
+            thread::spawn(move || {
+                let addr = SocketAddr::new(IpAddr::V4(peer.ip), peer.reply.edgeflow_ctrl_port);
+                let result = {
+                    let store = lock(trust());
+                    // The store lock is held only for the handshake's key operations, not the
+                    // pairing dialog below.
+                    connect_and_handshake(addr, &pc_name, &store, always_verify)
+                };
+                match result {
+                    Ok(HandshakeOutcome::Established(session)) => {
+                        lock(in_flight()).remove(&device_id);
+                        on_session_ready(session, ring);
+                    }
+                    Ok(HandshakeOutcome::NeedsPairing(pending)) => {
+                        if !interactive {
+                            pending.reject();
+                            lock(in_flight()).remove(&device_id);
+                            return;
+                        }
+                        set_toast(&format!(
+                            "设备「{}」请求连接 · 请在弹窗与手机上互相输入验证码",
+                            pending.info.name
+                        ));
+                        let id = device_id.clone();
+                        pair_dialog::show(
+                            pending,
+                            Box::new(move |res| {
+                                lock(in_flight()).remove(&id);
+                                match res {
+                                    Ok(session) => on_session_ready(session, ring),
+                                    Err(msg) => set_toast(&format!("配对未完成：{msg}")),
+                                }
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        lock(in_flight()).remove(&device_id);
+                        if interactive {
+                            set_toast(&format!("连接 {} 失败：{}", peer.reply.name, e));
+                        }
+                    }
+                }
+            });
         }
     });
 }
 
-pub fn confirm_pending_sas(audio_ring: Arc<AudioClockRing>) {
-    let Some(a) = APP.get() else { return; };
-    let pending = { a.lock().unwrap().pending_sas.take() };
-    let Some(p) = pending else { return; };
-
-    thread::spawn(move || {
-        let mut vault = EdgeLinkVault::load();
-        match confirm_sas_pairing(p.stream, &p.info, &p.ip.to_string(), &mut vault) {
-            Ok((writer, reader)) => {
-                activate_authenticated_slot(p.slot, p.ip, p.info, writer, reader, audio_ring);
-                set_toast("配对成功！已写入 %APPDATA%\\EdgeLink\\peers.json 共享信任库");
-            }
-            Err(e) => {
-                set_toast(&format!("配对确认失败: {}", e));
-            }
+/// Keeps trusted phones connected: re-runs discovery whenever a remembered slot is empty.
+pub fn spawn_reconnect_supervisor(audio_ring: Arc<AudioClockRing>) {
+    thread::spawn(move || loop {
+        thread::sleep(RECONNECT_PERIOD);
+        let Some(a) = APP.get() else { continue };
+        let need = {
+            let g = lock(a);
+            let left_missing = !g.left_serial.is_empty() && !g.left_session.as_ref().is_some_and(|s| s.is_alive());
+            let right_missing = !g.right_serial.is_empty() && !g.right_session.as_ref().is_some_and(|s| s.is_alive());
+            left_missing || right_missing
+        };
+        if need && lock(in_flight()).is_empty() && !lock(trust()).peers.is_empty() {
+            connect_peers(audio_ring.clone(), false);
         }
     });
 }
 
-pub fn activate_authenticated_slot(
-    slot: usize,
-    ip: Ipv4Addr,
-    info: PhoneHelloInfo,
-    mut writer: EncryptedTcpWriter,
-    mut reader: EncryptedTcpReader,
-    audio_ring: Arc<AudioClockRing>,
-) {
-    let target = if slot == 0 {
-        ActiveScreen::LeftPhone
-    } else {
-        ActiveScreen::RightPhone
+fn slot_of_live_device(device_id: &str) -> Option<usize> {
+    let a = APP.get()?;
+    let g = lock(a);
+    if g.left_session.as_ref().is_some_and(|s| s.is_alive() && s.device_id == device_id) {
+        return Some(0);
+    }
+    if g.right_session.as_ref().is_some_and(|s| s.is_alive() && s.device_id == device_id) {
+        return Some(1);
+    }
+    None
+}
+
+/// Remembered slot for this device, else the first free slot.
+fn pick_slot(device_id: &str) -> Option<usize> {
+    let a = APP.get()?;
+    let g = lock(a);
+    let free = |s: &Option<SlotSessionHandle>| !s.as_ref().is_some_and(|h| h.is_alive());
+    if g.left_serial == device_id && free(&g.left_session) {
+        return Some(0);
+    }
+    if g.right_serial == device_id && free(&g.right_session) {
+        return Some(1);
+    }
+    let left_reserved = !g.left_serial.is_empty() && g.left_serial != device_id;
+    let right_reserved = !g.right_serial.is_empty() && g.right_serial != device_id;
+    if free(&g.left_session) && !left_reserved {
+        return Some(0);
+    }
+    if free(&g.right_session) && !right_reserved {
+        return Some(1);
+    }
+    if free(&g.left_session) {
+        return Some(0);
+    }
+    if free(&g.right_session) {
+        return Some(1);
+    }
+    None
+}
+
+fn on_session_ready(session: SecureSession, audio_ring: Arc<AudioClockRing>) {
+    let IpAddr::V4(ip) = session.info.ip else { return };
+    {
+        let mut store = lock(trust());
+        if session.newly_paired {
+            store.add_paired(&session.info.name, &session.info.static_pub, &ip.to_string(), &session.info.hid_tier, now_ms());
+        } else {
+            store.touch(&session.info.static_pub, &ip.to_string(), &session.info.hid_tier, now_ms());
+        }
+        if let Err(e) = store.save() {
+            set_toast(&format!("无法保存信任列表：{e}"));
+        }
+    }
+    let Some(slot) = pick_slot(&session.info.device_id) else {
+        set_toast(&format!("左右两个位置都已占用，未接入「{}」", session.info.name));
+        let _ = session.control.shutdown(Shutdown::Both);
+        return;
     };
+    let name = session.info.name.clone();
+    let newly = session.newly_paired;
+    activate_session(slot, ip, session, audio_ring);
+    set_toast(&if newly {
+        format!("✔ 已与「{name}」完成双端验证并建立加密连接")
+    } else {
+        format!("已自动连接受信任设备「{name}」(AES-256-GCM 加密)")
+    });
+}
+
+fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_ring: Arc<AudioClockRing>) {
+    let SecureSession { info, mut writer, mut reader, udp_tx, mut udp_rx, control, .. } = session;
+    let target = if slot == 0 { ActiveScreen::LeftPhone } else { ActiveScreen::RightPhone };
+
+    let Ok(udp_sock) = bind_udp_with_vpn_bypass("0.0.0.0:0", Some(ip)) else {
+        set_toast("无法创建 UDP 媒体通道");
+        let _ = control.shutdown(Shutdown::Both);
+        return;
+    };
+    let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let udp_sock = Arc::new(udp_sock);
 
     let (tx, rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(512);
     let alive = Arc::new(AtomicBool::new(true));
     let last_pong_ms = Arc::new(AtomicU64::new(now_ms()));
-
     let handle = SlotSessionHandle {
         ip,
         device_id: info.device_id.clone(),
-        tier: info.hid_tier.clone(),
         tx: tx.clone(),
         alive: alive.clone(),
+        control: Arc::new(control),
+        udp_sock: udp_sock.clone(),
+        udp_tx: udp_tx.clone(),
     };
 
-    if let Some(a) = APP.get() {
-        let mut g = a.lock().unwrap();
-        let udp_dest = format!("{}:{}", ip, EDGEFLOW_UDP_PORT);
+    let Some(a) = APP.get() else { return };
+    let (hook_ctx, phone_to_pc_audio) = {
+        let mut g = lock(a);
+        let previous = if slot == 0 { g.left_session.take() } else { g.right_session.take() };
+        if let Some(old) = previous {
+            old.close();
+        }
         if slot == 0 {
             g.left_name = info.name.clone();
             g.left_serial = info.device_id.clone();
             g.left_ip = ip.to_string();
             g.left_tier = info.hid_tier.clone();
-            g.left_audio_target = Some(udp_dest);
-            g.left_session = Some(handle);
+            g.left_session = Some(handle.clone());
         } else {
             g.right_name = info.name.clone();
             g.right_serial = info.device_id.clone();
+            g.right_ip = ip.to_string();
             g.right_tier = info.hid_tier.clone();
-            g.right_audio_target = Some(udp_dest);
-            g.right_session = Some(handle);
+            g.right_session = Some(handle.clone());
         }
         refresh_primary_audio_target(&g);
         persist_config(&g);
-    }
+        (g.hook_ctx.clone(), g.phone_to_pc_audio.clone())
+    };
 
     configure_slot_forward_hid(slot, ip, &info.hid_tier, info.width, info.height, tx.clone(), alive.clone());
 
-    // 1. Encrypted TCP Writer + 1s Ping + 200ms IME State Sync
-    let alive_tx = alive.clone();
-    let tx_ping = tx.clone();
-    thread::spawn(move || {
-        while alive_tx.load(Ordering::Acquire) {
-            if let Ok((msg_type, payload)) = rx.recv() {
-                if writer.send(msg_type, &payload).is_err() {
-                    alive_tx.store(false, Ordering::Release);
+    // 1. Writer: exits as soon as the session dies (no thread leak on disconnect).
+    {
+        let alive = alive.clone();
+        let handle = handle.clone();
+        thread::spawn(move || {
+            while alive.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok((t, p)) => {
+                        if writer.send(t, &p).is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            handle.close();
+        });
+    }
+
+    // 2. Heartbeat + IME state sync + anti-lockout watchdog. Locks only the hook context
+    //    (never the big app lock), so it cannot be starved by UI work.
+    {
+        let alive = alive.clone();
+        let tx = tx.clone();
+        let last_pong = last_pong_ms.clone();
+        let hook_ctx = hook_ctx.clone();
+        let handle = handle.clone();
+        thread::spawn(move || {
+            let mut last_ime: u8 = 0xFF;
+            let mut tick = 0u32;
+            while alive.load(Ordering::Acquire) {
+                let f = query_windows_key_ime_state();
+                if f != last_ime {
+                    last_ime = f;
+                    let _ = tx.try_send((TCP_KEY_IME_STATE, vec![f]));
+                }
+                if tick % 5 == 0 {
+                    let _ = tx.try_send((TCP_PING, now_ms().to_be_bytes().to_vec()));
+                }
+                let stale = now_ms().saturating_sub(last_pong.load(Ordering::Acquire));
+                if stale > WATCHDOG_STALE_MS {
+                    release_cursor_if_on(&hook_ctx, target);
+                }
+                if stale > WATCHDOG_STALE_MS * 3 {
+                    handle.close(); // dead peer: let the supervisor reconnect
                     break;
                 }
-            } else {
-                break;
+                tick = tick.wrapping_add(1);
+                thread::sleep(Duration::from_millis(200));
             }
-        }
-    });
+            release_cursor_if_on(&hook_ctx, target);
+        });
+    }
 
-    let alive_hb = alive.clone();
-    let last_pong_hb = last_pong_ms.clone();
-    thread::spawn(move || {
-        let mut last_ime: u8 = 0xFF;
-        let mut tick = 0u32;
-        while alive_hb.load(Ordering::Acquire) {
-            let f = query_windows_key_ime_state();
-            if f != last_ime {
-                last_ime = f;
-                let _ = tx_ping.try_send((TCP_KEY_IME_STATE, vec![f]));
-            }
-            if tick % 5 == 0 {
-                let ts = now_ms().to_be_bytes().to_vec();
-                let _ = tx_ping.try_send((TCP_PING, ts));
-            }
-            // Anti-lockout watchdog: if mouse is on phone and heartbeat > 2.8s stale, force return to PC
-            let stale = now_ms().saturating_sub(last_pong_hb.load(Ordering::Acquire));
-            if stale > 2800 {
-                if let Some(a) = APP.get() {
-                    if let Ok(g) = a.try_lock() {
-                        if let Ok(mut ctx) = g.hook_ctx.try_lock() {
-                            if ctx.topology.active == target {
-                                ctx.force_return_to_pc_now();
+    // 3. Encrypted TCP reader
+    {
+        let alive = alive.clone();
+        let last_pong = last_pong_ms.clone();
+        let tx = tx.clone();
+        let handle = handle.clone();
+        let (w_px, h_px) = (info.width, info.height);
+        thread::spawn(move || {
+            let mut injector = SubPixelInjector::new();
+            let mut h264_dec: Option<MfH264Decoder> = None;
+            let mut shm_writer: Option<VCamShmWriter> = None;
+            let (mut nv12, mut yuy2, mut bgra) = (Vec::new(), Vec::new(), Vec::new());
+
+            while alive.load(Ordering::Acquire) {
+                let Ok((msg_type, payload)) = reader.recv() else { break };
+                match msg_type {
+                    TCP_PONG => {
+                        last_pong.store(now_ms(), Ordering::Release);
+                        if let Ok(b) = <[u8; 8]>::try_from(payload.as_slice()) {
+                            let rtt = (now_ms().saturating_sub(u64::from_be_bytes(b)) as f64).clamp(0.2, 999.0);
+                            if let Some(a) = APP.get() {
+                                if let Ok(mut g) = a.try_lock() {
+                                    if slot == 0 { g.left_rtt_ms = rtt } else { g.right_rtt_ms = rtt }
+                                }
                             }
                         }
                     }
-                }
-            }
-            tick = tick.wrapping_add(1);
-            thread::sleep(Duration::from_millis(200));
-        }
-    });
-
-    // 2. Encrypted TCP Reader
-    let alive_rx = alive.clone();
-    let last_pong_rx = last_pong_ms.clone();
-    let tx_rx = tx.clone();
-    let w_px = info.width;
-    let h_px = info.height;
-    thread::spawn(move || {
-        let mut injector = SubPixelInjector::new();
-        let mut h264_dec: Option<MfH264Decoder> = None;
-        let mut shm_writer: Option<VCamShmWriter> = None;
-        let mut nv12_buf = Vec::new();
-        let mut yuy2_buf = Vec::new();
-        let mut bgra_buf = Vec::new();
-
-        while alive_rx.load(Ordering::Acquire) {
-            let Ok((msg_type, payload)) = reader.recv() else {
-                break;
-            };
-            match msg_type {
-                TCP_PONG => {
-                    let prev = last_pong_rx.swap(now_ms(), Ordering::Release);
-                    if payload.len() == 8 {
-                        let sent = u64::from_be_bytes(payload[..8].try_into().unwrap_or([0; 8]));
-                        let rtt = (now_ms().saturating_sub(sent) as f64).clamp(0.2, 999.0);
+                    TCP_PING => {
+                        let _ = tx.try_send((TCP_PONG, payload));
+                    }
+                    TCP_HID_REVERSE => {
+                        if let Some(ev) = ReverseHidEvent::decode(&payload) {
+                            injector.handle_event(ev);
+                        }
+                    }
+                    TCP_VIDEO_JPEG => {
+                        web_ui::cam_hub().push_jpeg(&payload);
+                        if payload.is_empty() {
+                            cam_preview::hide_preview_window();
+                        } else {
+                            cam_preview::push_preview_jpeg(&payload);
+                        }
+                    }
+                    TCP_CAM_ROTATE => {
+                        if let Some(&q) = payload.first() {
+                            cam_preview::set_preview_rotation(q);
+                            if let Some(a) = APP.get() {
+                                lock(a).cam_rot = q % 4;
+                            }
+                        }
+                    }
+                    TCP_VIDEO_NALU => {
+                        if payload.is_empty() {
+                            cam_preview::hide_preview_window();
+                            continue;
+                        }
+                        if h264_dec.is_none() {
+                            // Initial size is a hint only; the decoder adopts the stream's real
+                            // resolution from the SPS.
+                            h264_dec = MfH264Decoder::new(1280, 720);
+                            shm_writer = VCamShmWriter::create();
+                            cam_preview::show_preview_window();
+                        }
+                        if let Some(dec) = h264_dec.as_mut() {
+                            if dec.decode_annex_b(&payload, &mut nv12) {
+                                let (w, h) = (dec.width as usize, dec.height as usize);
+                                if let Some(shm) = shm_writer.as_mut() {
+                                    nv12_to_yuy2(&nv12, w, h, &mut yuy2);
+                                    shm.write_yuy2_frame(dec.width, dec.height, 0, &yuy2);
+                                }
+                                nv12_to_bgra(&nv12, w, h, &mut bgra);
+                                cam_preview::push_preview_bgra(dec.width, dec.height, &bgra);
+                            }
+                        }
+                    }
+                    TCP_NOTIFICATION => {
+                        let text: String = String::from_utf8_lossy(&payload).chars().take(512).collect();
                         if let Some(a) = APP.get() {
-                            if let Ok(mut g) = a.try_lock() {
-                                if slot == 0 { g.left_rtt_ms = rtt; } else { g.right_rtt_ms = rtt; }
+                            let mut g = lock(a);
+                            g.notifications.insert(0, format!("[手机通知] {}", text.replace('|', " · ")));
+                            g.notifications.truncate(8);
+                            g.toast = format!("收到手机通知: {}", text.replace('|', " - "));
+                        }
+                    }
+                    TCP_CLIPBOARD_SYNC => {
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        write_pc_clipboard(&text);
+                        set_toast(&format!("已同步手机剪贴板: {}", text.chars().take(36).collect::<String>()));
+                    }
+                    TCP_TIER_UPDATE => {
+                        let tier = String::from_utf8_lossy(&payload).trim().to_string();
+                        if matches!(tier.as_str(), "L0" | "L1" | "L2") {
+                            if let Some(a) = APP.get() {
+                                let mut g = lock(a);
+                                if slot == 0 { g.left_tier = tier.clone() } else { g.right_tier = tier.clone() }
                             }
-                        }
-                    } else {
-                        let _ = prev;
-                    }
-                }
-                TCP_HID_REVERSE => {
-                    if let Some(ev) = ReverseHidEvent::decode(&payload) {
-                        injector.handle_event(ev);
-                    }
-                }
-                TCP_VIDEO_JPEG => {
-                    web_ui::cam_hub().push_jpeg(&payload);
-                    if payload.is_empty() {
-                        cam_preview::hide_preview_window();
-                    } else {
-                        cam_preview::push_preview_jpeg(&payload);
-                    }
-                }
-                TCP_CAM_ROTATE => {
-                    if let Some(&q) = payload.first() {
-                        cam_preview::set_preview_rotation(q);
-                        if let Some(a) = APP.get() {
-                            if let Ok(mut g) = a.try_lock() { g.cam_rot = q % 4; }
+                            configure_slot_forward_hid(slot, ip, &tier, w_px, h_px, tx.clone(), alive.clone());
                         }
                     }
-                }
-                TCP_VIDEO_NALU => {
-                    if payload.is_empty() {
-                        cam_preview::hide_preview_window();
-                        continue;
-                    }
-                    if h264_dec.is_none() {
-                        h264_dec = MfH264Decoder::new(1280, 720);
-                        shm_writer = VCamShmWriter::create();
-                        cam_preview::show_preview_window();
-                    }
-                    if let Some(dec) = h264_dec.as_mut() {
-                        if dec.decode_annex_b(&payload, &mut nv12_buf) {
-                            let w = dec.width as usize;
-                            let h = dec.height as usize;
-                            if let Some(shm) = shm_writer.as_mut() {
-                                nv12_to_yuy2(&nv12_buf, w, h, &mut yuy2_buf);
-                                shm.write_yuy2_frame(dec.width, dec.height, 0, &yuy2_buf);
-                            }
-                            nv12_to_bgra(&nv12_buf, w, h, &mut bgra_buf);
-                            cam_preview::push_preview_bgra(dec.width, dec.height, &bgra_buf);
+                    TCP_ADB_PORT_REPORT => {
+                        if let Ok(port) = String::from_utf8_lossy(&payload).trim().parse::<u16>() {
+                            revive_l2_daemon(slot, ip, port, w_px, h_px, tx.clone(), alive.clone());
                         }
                     }
+                    _ => {}
                 }
-                TCP_NOTIFICATION => {
-                    let text = String::from_utf8_lossy(&payload).to_string();
-                    if let Some(a) = APP.get() {
-                        let mut g = a.lock().unwrap();
-                        g.notifications.insert(0, format!("[手机通知] {}", text.replace('|', " · ")));
-                        g.notifications.truncate(8);
-                        g.toast = format!("收到手机通知: {}", text.replace('|', " - "));
-                    }
-                }
-                TCP_CLIPBOARD_SYNC => {
-                    let text = String::from_utf8_lossy(&payload).to_string();
-                    write_pc_clipboard(&text);
-                    set_toast(&format!("已同步手机剪贴板: {}", text.chars().take(36).collect::<String>()));
-                }
-                TCP_TIER_UPDATE => {
-                    let tier = String::from_utf8_lossy(&payload).trim().to_string();
-                    if let Some(a) = APP.get() {
-                        let mut g = a.lock().unwrap();
-                        if slot == 0 { g.left_tier = tier.clone(); } else { g.right_tier = tier.clone(); }
-                    }
-                    configure_slot_forward_hid(slot, ip, &tier, w_px, h_px, tx_rx.clone(), alive_rx.clone());
-                }
-                TCP_ADB_PORT_REPORT => {
-                    if let Ok(port) = String::from_utf8_lossy(&payload).trim().parse::<u16>() {
-                        revive_l2_daemon(slot, ip, port, w_px, h_px, tx_rx.clone(), alive_rx.clone());
-                    }
-                }
-                _ => {}
             }
-        }
-        alive_rx.store(false, Ordering::Release);
-    });
+            handle.close();
+        });
+    }
 
-    // 3. Reversed UDP :27212 Hole-Punching & Real-Time Media/HID RX
-    let alive_udp = alive.clone();
+    // 4. Encrypted UDP: hole-punch heartbeat + phone -> PC HID / audio. Datagrams that are not
+    //    from this phone or fail authentication are dropped.
+    {
+        let alive = alive.clone();
+        thread::spawn(move || {
+            let dest = SocketAddr::new(IpAddr::V4(ip), EDGEFLOW_UDP_PORT);
+            let mut injector = SubPixelInjector::new();
+            let mut pkt = [0u8; 2048];
+            let mut last_hello: Option<Instant> = None;
+            while alive.load(Ordering::Acquire) {
+                if last_hello.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                    if let Some(hello) = udp_tx.seal(STREAM_UDP_HELLO, 0, 0, &[]) {
+                        let _ = udp_sock.send_to(&hello, dest);
+                    }
+                    last_hello = Some(Instant::now());
+                }
+                let Ok((n, from)) = udp_sock.recv_from(&mut pkt) else { continue };
+                if from.ip() != IpAddr::V4(ip) {
+                    continue;
+                }
+                let Some((hdr, payload)) = udp_rx.open(&pkt[..n]) else { continue };
+                match hdr.stream_id {
+                    STREAM_HID_REVERSE => {
+                        if let Some(ev) = ReverseHidEvent::decode(&payload) {
+                            injector.handle_event(ev);
+                        }
+                    }
+                    STREAM_AUDIO_PCM => {
+                        if phone_to_pc_audio.load(Ordering::Acquire) {
+                            audio_ring.push_pcm_le(&payload, hdr.pts_us);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+fn release_cursor_if_on(hook_ctx: &Arc<Mutex<HookContext>>, target: ActiveScreen) {
+    let mut ctx = lock(hook_ctx);
+    if ctx.topology.active == target {
+        ctx.force_return_to_pc_now();
+    }
+}
+
+fn set_slot_conn(slot: usize, disp: PhoneDisplay, conn: Option<DeviceConn>) {
+    if let Some(a) = APP.get() {
+        let g = lock(a);
+        let mut ctx = lock(&g.hook_ctx);
+        if slot == 0 {
+            ctx.topology.left_phone = disp;
+            ctx.left_conn = conn;
+        } else {
+            ctx.topology.right_phone = disp;
+            ctx.right_conn = conn;
+        }
+    }
+}
+
+fn configure_l1(slot: usize, w: i32, h: i32, ctrl_tx: SyncSender<(u8, Vec<u8>)>, alive: Arc<AtomicBool>) {
+    let (l1_tx, l1_rx) = mpsc::sync_channel::<Vec<u8>>(256);
+    let alive_l1 = alive.clone();
     thread::spawn(move || {
-        let Ok(sock) = bind_udp_with_vpn_bypass("0.0.0.0:0", Some(ip)) else { return; };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-        let dest = SocketAddr::new(IpAddr::V4(ip), EDGEFLOW_UDP_PORT);
-        let mut hello_pkt = [0u8; UDP_HEADER_LEN];
-        UdpHeader {
-            magic: UDP_MAGIC,
-            stream_id: STREAM_UDP_HELLO,
-            flags: 0,
-            seq_num: 1,
-            pts_us: 0,
-        }
-        .encode(&mut hello_pkt);
-        let _ = sock.send_to(&hello_pkt, dest);
-
-        let mut injector = SubPixelInjector::new();
-        let mut nalu_rx = NaluReassembler::new();
-        let mut shm_writer = VCamShmWriter::create();
-        let mut h264_dec = MfH264Decoder::new(1280, 720);
-        let mut nv12_buf = Vec::new();
-        let mut yuy2_buf = Vec::new();
-        let mut pkt = [0u8; 2048];
-        let mut last_hello = Instant::now();
-
-        while alive_udp.load(Ordering::Acquire) {
-            if last_hello.elapsed() >= Duration::from_millis(500) {
-                let _ = sock.send_to(&hello_pkt, dest);
-                last_hello = Instant::now();
-            }
-            let Ok((n, _)) = sock.recv_from(&mut pkt) else { continue; };
-            let Some(hdr) = UdpHeader::decode(&pkt[..n]) else { continue; };
-            let payload = &pkt[UDP_HEADER_LEN..n];
-            match hdr.stream_id {
-                STREAM_HID_REVERSE => {
-                    if let Some(ev) = ReverseHidEvent::decode(payload) {
-                        injector.handle_event(ev);
-                    }
+        while alive_l1.load(Ordering::Acquire) {
+            match l1_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(pkt) => {
+                    let _ = ctrl_tx.try_send((TCP_L1_HID_INPUT, pkt)); // drop when congested
                 }
-                STREAM_VIDEO_NALU => {
-                    if let (Some((annex_b, pts_us, _)), _) = nalu_rx.push_packet(&hdr, payload) {
-                        if let (Some(dec), Some(shm)) = (h264_dec.as_mut(), shm_writer.as_mut()) {
-                            if dec.decode_annex_b(&annex_b, &mut nv12_buf) {
-                                nv12_to_yuy2(&nv12_buf, dec.width as usize, dec.height as usize, &mut yuy2_buf);
-                                shm.write_yuy2_frame(dec.width, dec.height, pts_us, &yuy2_buf);
-                            }
-                        }
-                    }
-                }
-                STREAM_AUDIO_PCM => {
-                    let allow = APP.get().map(|a| a.lock().unwrap().phone_to_pc_audio).unwrap_or(true);
-                    if allow {
-                        audio_ring.push_pcm_le(payload, hdr.pts_us);
-                    }
-                }
-                _ => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });
+    set_slot_conn(slot, PhoneDisplay { connected: true, width: w, height: h }, Some(DeviceConn::from_channel(l1_tx, alive)));
 }
 
 fn configure_slot_forward_hid(
@@ -451,65 +576,63 @@ fn configure_slot_forward_hid(
     ctrl_tx: SyncSender<(u8, Vec<u8>)>,
     alive: Arc<AtomicBool>,
 ) {
-    let target = if slot == 0 {
-        ActiveScreen::LeftPhone
-    } else {
-        ActiveScreen::RightPhone
-    };
-
+    let target = if slot == 0 { ActiveScreen::LeftPhone } else { ActiveScreen::RightPhone };
     match tier {
         "L2" => {
             thread::spawn(move || {
-                let addr = format!("{}:27183", ip);
-                if let Some((conn, disp, rtt)) = connect_daemon(&addr, target) {
-                    if let Some(a) = APP.get() {
-                        let mut g = a.lock().unwrap();
-                        if slot == 0 { g.left_rtt_ms = rtt; } else { g.right_rtt_ms = rtt; }
-                        let mut ctx = g.hook_ctx.lock().unwrap();
-                        if slot == 0 { ctx.topology.left_phone = disp; ctx.left_conn = Some(conn); }
-                        else { ctx.topology.right_phone = disp; ctx.right_conn = Some(conn); }
-                    }
-                }
-            });
-        }
-        "L1" => {
-            let (l1_tx, l1_rx) = mpsc::sync_channel::<Vec<u8>>(256);
-            let alive_l1 = alive.clone();
-            thread::spawn(move || {
-                while alive_l1.load(Ordering::Acquire) {
-                    if let Ok(pkt) = l1_rx.recv() {
-                        if ctrl_tx.try_send((TCP_L1_HID_INPUT, pkt)).is_err() {
-                            // drop oldest if congested
+                // The daemon listens on the phone's loopback only; reach it through an
+                // authenticated ADB forward. Fall back to L1 over the encrypted session.
+                let daemon = adb_forward_daemon(ip).and_then(|port| connect_daemon(&format!("127.0.0.1:{port}"), target));
+                match daemon {
+                    Some((conn, disp, rtt)) => {
+                        if let Some(a) = APP.get() {
+                            let mut g = lock(a);
+                            if slot == 0 { g.left_rtt_ms = rtt } else { g.right_rtt_ms = rtt }
                         }
-                    } else {
-                        break;
+                        set_slot_conn(slot, disp, Some(conn));
                     }
+                    None => configure_l1(slot, w, h, ctrl_tx, alive),
                 }
             });
-            let conn = DeviceConn::from_channel(l1_tx, alive);
-            let disp = PhoneDisplay { connected: true, width: w, height: h };
-            if let Some(a) = APP.get() {
-                let g = a.lock().unwrap();
-                let mut ctx = g.hook_ctx.lock().unwrap();
-                if slot == 0 { ctx.topology.left_phone = disp; ctx.left_conn = Some(conn); }
-                else { ctx.topology.right_phone = disp; ctx.right_conn = Some(conn); }
-            }
         }
+        "L1" => configure_l1(slot, w, h, ctrl_tx, alive),
         _ => {
-            // L0: lock screen edge to prevent trapping cursor while keeping media/reverse HID active
-            if let Some(a) = APP.get() {
-                let g = a.lock().unwrap();
-                let mut ctx = g.hook_ctx.lock().unwrap();
-                if slot == 0 {
-                    ctx.topology.left_phone.connected = false;
-                    ctx.left_conn = None;
-                } else {
-                    ctx.topology.right_phone.connected = false;
-                    ctx.right_conn = None;
-                }
-            }
+            // L0: keep the edge closed so the cursor can never be trapped; media/reverse HID stay up.
+            set_slot_conn(slot, PhoneDisplay { connected: false, width: w, height: h }, None);
         }
     }
+}
+
+fn adb(args: &[&str]) -> Option<String> {
+    let out = Command::new(config::find_adb()).args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Finds the ADB serial for `ip` and creates `tcp:<free> -> tcp:27183`; returns the local port.
+fn adb_forward_daemon(ip: Ipv4Addr) -> Option<u16> {
+    let devices = adb(&["devices"])?;
+    let prefix = format!("{ip}:");
+    let serial = devices
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            Some((parts.next()?, parts.next()?))
+        })
+        .find(|(s, state)| s.starts_with(&prefix) && *state == "device")
+        .map(|(s, _)| s.to_string())?;
+    adb(&["-s", &serial, "forward", "tcp:0", "tcp:27183"])?.trim().parse().ok()
+}
+
+const DAEMON_START: &str = "nohup sh -c 'CLASSPATH=/data/local/tmp/edgeflow-agent.apk app_process64 /system/bin com.edgeflow.agent.EdgeFlowAgent --port 27183 --audio-port 27184 >/data/local/tmp/edgeflow.log 2>&1' >/dev/null 2>&1 &";
+
+fn push_and_start_daemon(target: &str) {
+    let apk = config::find_daemon_apk();
+    if apk.exists() {
+        let _ = adb(&["-s", target, "push", &apk.to_string_lossy(), "/data/local/tmp/edgeflow-agent.apk"]);
+    }
+    let _ = adb(&["-s", target, "shell", "pkill -f com.edgeflow.agent.EdgeFlowAgent || true"]);
+    let _ = adb(&["-s", target, "shell", DAEMON_START]);
 }
 
 fn revive_l2_daemon(
@@ -522,129 +645,130 @@ fn revive_l2_daemon(
     alive: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
-        let adb = config::find_adb();
-        let target = format!("{}:{}", ip, adb_port);
-        let _ = Command::new(&adb)
-            .args(["connect", &target])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let apk = config::find_daemon_apk();
-        if apk.exists() {
-            let _ = Command::new(&adb)
-                .args(["-s", &target, "push", &apk.to_string_lossy(), "/data/local/tmp/edgeflow-agent.apk"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+        let target = format!("{ip}:{adb_port}");
+        // `adb connect` only succeeds for a PC this phone already authorised for wireless debugging.
+        if adb(&["connect", &target]).is_none_or(|o| !o.contains("connected")) {
+            return;
         }
-        let _ = Command::new(&adb)
-            .args(["-s", &target, "shell", "pkill -f com.edgeflow.agent.EdgeFlowAgent || true"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = Command::new(&adb)
-            .args(["-s", &target, "shell", "nohup sh -c 'CLASSPATH=/data/local/tmp/edgeflow-agent.apk app_process64 /system/bin com.edgeflow.agent.EdgeFlowAgent --port 27183 --audio-port 27184 >/data/local/tmp/edgeflow.log 2>&1' >/dev/null 2>&1 &"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        push_and_start_daemon(&target);
         thread::sleep(Duration::from_millis(450));
         configure_slot_forward_hid(slot, ip, "L2", w, h, ctrl_tx, alive);
         if let Some(a) = APP.get() {
-            let mut g = a.lock().unwrap();
-            if slot == 0 { g.left_tier = "L2".to_string(); } else { g.right_tier = "L2".to_string(); }
+            let mut g = lock(a);
+            if slot == 0 { g.left_tier = "L2".into() } else { g.right_tier = "L2".into() }
         }
-        set_toast("L2 原生 /dev/uhid 硬件光标已自动静默复活 (<3ms)");
+        set_toast("L2 原生光标守护进程已恢复 (经 ADB 加密通道)");
     });
 }
 
-/// Starts the one-time Wireless Debugging QR Pairing Wizard:
-/// 1. Generates WIFI:T:ADB;S:<svc>;P:<pwd>;;
-/// 2. Listens for _adb-tls-pairing._tcp.local, runs `adb pair`, then `_adb-tls-connect._tcp.local`, runs `adb connect`
-/// 3. Launches EdgeFlowAgent (/dev/uhid) & grants WRITE_SECURE_SETTINGS for permanent reboot auto-revive!
+/// Starts the one-time Wireless Debugging QR pairing wizard. The pairing password comes from
+/// the OS CSPRNG.
 pub fn start_wireless_adb_qr_wizard() -> (String, String) {
-    let suffix = (now_ms() % 9000 + 1000) as u32;
-    let svc = format!("EdgeFlow-{}", suffix);
-    let pass = format!("{:06}", (now_ms() % 900_000) + 100_000);
-    let qr_payload = format!("WIFI:T:ADB;S:{};P:{};;", svc, pass);
+    let svc = format!("EdgeFlow-{:04}", random_below(10_000));
+    let pass = format!("{:06}", random_below(1_000_000));
+    let qr_payload = format!("WIFI:T:ADB;S:{svc};P:{pass};;");
     let pass_bg = pass.clone();
+    let svc_bg = svc.clone();
 
     thread::spawn(move || {
         set_toast("请用手机「无线调试 -> 使用二维码配对设备」扫描屏幕二维码...");
-        let adb = config::find_adb();
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut paired_ip: Option<Ipv4Addr> = None;
-
-        while Instant::now() < deadline {
-            let services = query_mdns_service("_adb-tls-pairing._tcp.local", Duration::from_millis(600));
-            if let Some(s) = services.first() {
-                let target = format!("{}:{}", s.ip, s.port);
-                let out = Command::new(&adb)
-                    .args(["pair", &target, &pass_bg])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                if let Ok(o) = out {
-                    if o.status.success() {
-                        paired_ip = Some(s.ip);
-                        break;
-                    }
+        while Instant::now() < deadline && paired_ip.is_none() {
+            // Only answer the pairing service advertised under our random service name.
+            for s in query_mdns_service("_adb-tls-pairing._tcp.local", Duration::from_millis(600)) {
+                if !s.instance.contains(&svc_bg) {
+                    continue;
+                }
+                if adb(&["pair", &format!("{}:{}", s.ip, s.port), &pass_bg]).is_some() {
+                    paired_ip = Some(s.ip);
+                    break;
                 }
             }
             thread::sleep(Duration::from_millis(300));
         }
-
         let Some(ip) = paired_ip else {
             set_toast("无线调试二维码配对超时");
             return;
         };
 
-        set_toast("配对成功！正在连接无线调试并注入永续自愈钥匙...");
+        set_toast("配对成功！正在连接无线调试并启动 L2 守护进程...");
         let conn_deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < conn_deadline {
             let conns = query_mdns_service("_adb-tls-connect._tcp.local", Duration::from_millis(500));
             if let Some(c) = conns.into_iter().find(|c| c.ip == ip) {
                 let target = format!("{}:{}", c.ip, c.port);
-                let _ = Command::new(&adb).args(["connect", &target]).creation_flags(CREATE_NO_WINDOW).output();
-                let _ = Command::new(&adb)
-                    .args(["-s", &target, "shell", "pm", "grant", "com.edgeflow.app", "android.permission.WRITE_SECURE_SETTINGS"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                let apk = config::find_daemon_apk();
-                if apk.exists() {
-                    let _ = Command::new(&adb)
-                        .args(["-s", &target, "push", &apk.to_string_lossy(), "/data/local/tmp/edgeflow-agent.apk"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                }
-                let _ = Command::new(&adb)
-                    .args(["-s", &target, "shell", "nohup sh -c 'CLASSPATH=/data/local/tmp/edgeflow-agent.apk app_process64 /system/bin com.edgeflow.agent.EdgeFlowAgent --port 27183 --audio-port 27184 >/data/local/tmp/edgeflow.log 2>&1' >/dev/null 2>&1 &"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                let _ = adb(&["connect", &target]);
+                let _ = adb(&["-s", &target, "shell", "pm", "grant", "com.edgeflow.app", "android.permission.WRITE_SECURE_SETTINGS"]);
+                push_and_start_daemon(&target);
                 if let Some(a) = APP.get() {
-                    a.lock().unwrap().qr_overlay = None;
+                    lock(a).qr_overlay = None;
                 }
-                set_toast("L2 原生光标已激活 + 永续自愈钥匙已注入 (手机重启也自动复活)！");
+                set_toast("L2 原生光标已激活 (守护进程仅监听手机本机回环地址)");
                 return;
             }
         }
+        set_toast("未找到无线调试连接端口，请确认手机仍处于无线调试界面");
     });
 
     (qr_payload, pass)
 }
 
-pub fn send_to_selected_sessions(msg_type: u8, payload: &[u8]) {
-    let Some(a) = APP.get() else { return; };
-    let txs: Vec<SyncSender<(u8, Vec<u8>)>> = {
-        let g = a.lock().unwrap();
+/// Sends a control message to every selected, connected phone.
+pub fn send_to_selected_sessions(msg_type: u8, payload: &[u8]) -> usize {
+    let Some(a) = APP.get() else { return 0 };
+    let targets: Vec<SlotSessionHandle> = {
+        let g = lock(a);
         let mut v = Vec::new();
         if g.left_selected {
-            if let Some(ref s) = g.left_session {
-                if s.alive.load(Ordering::Acquire) { v.push(s.tx.clone()); }
-            }
+            v.extend(g.left_session.clone().filter(|s| s.is_alive()));
         }
         if g.right_selected {
-            if let Some(ref s) = g.right_session {
-                if s.alive.load(Ordering::Acquire) { v.push(s.tx.clone()); }
-            }
+            v.extend(g.right_session.clone().filter(|s| s.is_alive()));
         }
         v
     };
-    for tx in txs {
-        let _ = tx.try_send((msg_type, payload.to_vec()));
+    let n = targets.len();
+    for s in targets {
+        let _ = s.tx.try_send((msg_type, payload.to_vec()));
     }
+    n
+}
+
+/// Session for the phone on the given side, if connected.
+pub fn session_for_slot(slot: usize) -> Option<SlotSessionHandle> {
+    let a = APP.get()?;
+    let g = lock(a);
+    let s = if slot == 0 { &g.left_session } else { &g.right_session };
+    s.clone().filter(|s| s.is_alive())
+}
+
+/// Removes a phone from the trust list and drops its live session.
+pub fn forget_device(device_id: &str) -> bool {
+    let removed = {
+        let mut store = lock(trust());
+        let r = store.forget(device_id);
+        let _ = store.save();
+        r
+    };
+    if let Some(a) = APP.get() {
+        let mut g = lock(a);
+        for s in [g.left_session.as_ref(), g.right_session.as_ref()].into_iter().flatten() {
+            if s.device_id == device_id {
+                s.close();
+            }
+        }
+        if g.left_serial == device_id {
+            g.left_serial.clear();
+        }
+        if g.right_serial == device_id {
+            g.right_serial.clear();
+        }
+        persist_config(&g);
+    }
+    removed
+}
+
+pub fn local_fingerprint() -> String {
+    lock(trust()).fingerprint()
 }
