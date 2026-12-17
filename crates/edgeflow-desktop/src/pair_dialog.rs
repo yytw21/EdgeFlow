@@ -110,6 +110,9 @@ const ID_REJECT: usize = 103;
 // WM_APP_STATUS wparam actions
 const ACT_REENABLE: usize = 1;
 const ACT_CLOSE_LATER: usize = 2;
+/// Text is a code heard from the phone's speaker: put it in the input box.
+const ACT_FILL_CODE: usize = 3;
+const ACT_INFO: usize = 4;
 
 pub type PairCallback = Box<dyn FnOnce(Result<SecureSession, String>) + Send>;
 
@@ -127,6 +130,8 @@ struct DlgState {
     last_peer: u8,
     /// Near-ultrasonic playback of the PC code (stopped when the dialog closes).
     sound: Option<u64>,
+    /// Microphone listener for the phone's code (stopped when the dialog closes).
+    mic_stop: Option<Arc<AtomicBool>>,
 }
 
 fn set_text(h: Hwnd, s: &str) {
@@ -232,12 +237,24 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
     SendMessageW(h_edit, EM_LIMITTEXT, 6, 0);
     let h_status = child(
         "STATIC",
-        "两端都输入正确验证码并确认后才会建立连接。",
+        if acoustic {
+            "🎤 正在聆听手机播放的声波验证码，也可手动输入。两端都确认后才会建立连接。"
+        } else {
+            "两端都输入正确验证码并确认后才会建立连接。"
+        },
         SS_CENTER, 20, 342, 400, 44, 0, font,
     );
     let h_ok = child("BUTTON", "确认设备", WS_TABSTOP | BS_DEFPUSHBUTTON, 60, 394, 150, 40, ID_OK, font_bold);
     let h_reject = child("BUTTON", "拒绝", WS_TABSTOP, 230, 394, 150, 40, ID_REJECT, font);
 
+    // Messages posted by the listener are only handled by the loop below, after the state exists.
+    let mic_stop = acoustic.then(|| {
+        let target = hwnd as usize;
+        crate::acoustic_tx::listen(
+            move |code| post_status(target, ACT_FILL_CODE, code),
+            move || post_status(target, ACT_INFO, "未找到可用麦克风，请手动输入手机上的验证码。".into()),
+        )
+    });
     let state = Box::new(DlgState {
         peer_state: pending.peer_state.clone(),
         pending: Arc::new(Mutex::new(Some(pending))),
@@ -251,8 +268,10 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
         close_at: None,
         last_peer: 0,
         sound,
+        mic_stop,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+
     SetTimer(hwnd, 1, 300, null_mut());
     ShowWindow(hwnd, 5);
     SetForegroundWindow(hwnd);
@@ -369,6 +388,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
         WM_APP_STATUS => {
             let text = *Box::from_raw(lp as *mut String);
             if let Some(st) = state(hwnd) {
+                if wp == ACT_FILL_CODE {
+                    if !st.busy.load(Ordering::Acquire) {
+                        set_text(st.h_edit, &text);
+                        set_text(st.h_status, "✅ 已通过声波收到手机验证码。请核对上方设备信息，无误后点击「确认设备」。");
+                        MessageBeep(0x40);
+                    }
+                    return 0;
+                }
                 set_text(st.h_status, &text);
                 match wp {
                     ACT_REENABLE => {
@@ -438,6 +465,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -
                 let st = Box::from_raw(p);
                 if let Some(t) = st.sound {
                     crate::acoustic_tx::stop(t);
+                }
+                if let Some(m) = &st.mic_stop {
+                    m.store(true, Ordering::Release);
                 }
                 if let Some(pp) = st.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     pp.reject();

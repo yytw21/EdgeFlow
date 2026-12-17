@@ -1,9 +1,9 @@
 //! Near-ultrasonic acoustic channel for pairing ("声波配对").
 //!
-//! While the pairing dialog is open, the PC plays its one-time code through the speakers as
-//! continuous-phase 12-FSK in the 17.5-18.9 kHz band (inaudible or barely audible for most adults).
-//! The phone listens with its microphone and fills the code in by itself; the user still checks
-//! the device details and taps "确认设备".
+//! While the pairing dialogs are open, each side plays its own one-time code as continuous-phase
+//! 12-FSK: the PC in 17.5-18.9 kHz, the phone in 15.9-17.3 kHz (both at once, see the band
+//! constants). Each side listens to the other band with its microphone and fills the code in by
+//! itself; the users still check the device details and tap "确认设备".
 //!
 //! Why this is a security feature and not just convenience: the code is bound to the handshake
 //! transcript, so a man in the middle sees different codes on its two legs. A remote attacker
@@ -21,7 +21,14 @@
 
 use std::f32::consts::PI;
 
-pub const TONE_BASE_HZ: f32 = 17_500.0;
+/// PC -> phone band: 17 500 - 18 875 Hz.
+pub const BAND_PC_TO_PHONE: f32 = 17_500.0;
+/// Phone -> PC band: 15 875 - 17 250 Hz. Both directions play at the same time; the 250 Hz guard
+/// (10 Goertzel bins) keeps even a device's own, much louder playback out of the band it listens
+/// to (Hann sidelobes are below -65 dB there), and each band's noise floor is estimated only from
+/// its own tones.
+pub const BAND_PHONE_TO_PC: f32 = 15_875.0;
+pub const TONE_BASE_HZ: f32 = BAND_PC_TO_PHONE;
 pub const TONE_STEP_HZ: f32 = 125.0;
 /// Tone 0 is SYNC, tones 1..=11 carry data.
 pub const NUM_TONES: usize = 12;
@@ -48,7 +55,11 @@ const SMOOTH_HOPS: usize = 3;
 const CONFIRMATIONS: u32 = 2;
 
 pub fn tone_hz(index: usize) -> f32 {
-    TONE_BASE_HZ + TONE_STEP_HZ * index as f32
+    band_tone_hz(BAND_PC_TO_PHONE, index)
+}
+
+pub fn band_tone_hz(base_hz: f32, index: usize) -> f32 {
+    base_hz + TONE_STEP_HZ * index as f32
 }
 
 /// Weighted mod-10 check digit. All weights are coprime with 10, so every single-digit error
@@ -113,13 +124,18 @@ pub fn tones_to_code(data_tones: &[u8]) -> Option<String> {
 
 /// Renders one frame as mono f32 samples (continuous phase, 10 ms fades, trailing silence).
 pub fn encode_frame(code: &str, sample_rate: u32) -> Option<Vec<f32>> {
+    encode_frame_band(code, sample_rate, BAND_PC_TO_PHONE)
+}
+
+/// [`encode_frame`] in an explicit band (see [`BAND_PC_TO_PHONE`], [`BAND_PHONE_TO_PC`]).
+pub fn encode_frame_band(code: &str, sample_rate: u32, base_hz: f32) -> Option<Vec<f32>> {
     let tones = code_to_tones(code)?;
     let ms = |m: u32| (sample_rate as u64 * m as u64 / 1000) as usize;
     let mut out = Vec::new();
     let mut phase = 0f32;
     for (i, &t) in tones.iter().enumerate() {
         let n = ms(if i == 0 { SYNC_MS } else { SYMBOL_MS });
-        let step = 2.0 * PI * tone_hz(t as usize) / sample_rate as f32;
+        let step = 2.0 * PI * band_tone_hz(base_hz, t as usize) / sample_rate as f32;
         for _ in 0..n {
             out.push(phase.sin() * AMPLITUDE);
             phase = (phase + step) % (2.0 * PI);
@@ -177,13 +193,18 @@ pub struct AcousticDecoder {
 }
 
 impl AcousticDecoder {
+    /// Decoder for the PC -> phone band.
     pub fn new(sample_rate: u32) -> Self {
+        Self::new_band(sample_rate, BAND_PC_TO_PHONE)
+    }
+
+    pub fn new_band(sample_rate: u32, base_hz: f32) -> Self {
         let win = (sample_rate * WINDOW_MS / 1000) as usize;
         let hop = (sample_rate * HOP_MS / 1000) as usize;
         let window = (0..win).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (win - 1) as f32).cos()).collect();
         let mut coeffs = [0f32; NUM_TONES];
         for (k, c) in coeffs.iter_mut().enumerate() {
-            *c = 2.0 * (2.0 * PI * tone_hz(k) / sample_rate as f32).cos();
+            *c = 2.0 * (2.0 * PI * band_tone_hz(base_hz, k) / sample_rate as f32).cos();
         }
         Self {
             win,
@@ -437,6 +458,35 @@ mod tests {
         assert_eq!(AcousticDecoder::new(fs).push(&noise), None);
     }
 
+    /// Both directions at once, as during a real pairing: each device hears its own playback far
+    /// louder (+26 dB) than the other side's, and must still decode the other side's band.
+    #[test]
+    fn both_directions_play_simultaneously() {
+        let fs = 48_000;
+        let mk = |code: &str, base: f32| {
+            let f = encode_frame_band(code, fs, base).unwrap();
+            let mut v = vec![0.0; 4_800];
+            for _ in 0..3 {
+                v.extend_from_slice(&f);
+            }
+            v
+        };
+        let pc = mk("363071", BAND_PC_TO_PHONE);
+        let phone = mk("152574", BAND_PHONE_TO_PC);
+        let n = pc.len().max(phone.len());
+        let at = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(0.0);
+        let mut rng = Rng(11);
+        // Phone microphone: its own speaker loud, the PC quiet.
+        let at_phone: Vec<f32> = (0..n).map(|i| 0.02 * at(&pc, i) + 0.4 * at(&phone, i) + 0.003 * rng.next()).collect();
+        // PC microphone: its own speaker loud, the phone quiet.
+        let at_pc: Vec<f32> = (0..n).map(|i| 0.4 * at(&pc, i) + 0.02 * at(&phone, i) + 0.003 * rng.next()).collect();
+        assert_eq!(AcousticDecoder::new_band(fs, BAND_PC_TO_PHONE).push(&at_phone).as_deref(), Some("363071"));
+        assert_eq!(AcousticDecoder::new_band(fs, BAND_PHONE_TO_PC).push(&at_pc).as_deref(), Some("152574"));
+        // And neither decoder picks up its own device's playback as a code.
+        assert_eq!(AcousticDecoder::new_band(fs, BAND_PHONE_TO_PC).push(&pc).as_deref(), None);
+        assert_eq!(AcousticDecoder::new_band(fs, BAND_PC_TO_PHONE).push(&phone).as_deref(), None);
+    }
+
     /// Writes the WAV fixture the Kotlin decoder test reads:
     /// `EDGEFLOW_WRITE_ACOUSTIC_FIXTURE=path cargo test -p edgeflow-protocol acoustic`
     #[test]
@@ -447,6 +497,11 @@ mod tests {
         assert_eq!(&wav[..4], b"RIFF");
         if let Ok(path) = std::env::var("EDGEFLOW_WRITE_ACOUSTIC_FIXTURE") {
             std::fs::write(path, &wav).unwrap();
+        }
+        // Clean single frame in the phone -> PC band: the Kotlin encoder must reproduce it.
+        let phone = wav_pcm16_mono(&encode_frame_band("152574", fs, BAND_PHONE_TO_PC).unwrap(), fs);
+        if let Ok(path) = std::env::var("EDGEFLOW_WRITE_ACOUSTIC_FIXTURE_PHONE") {
+            std::fs::write(path, &phone).unwrap();
         }
         // The fixture itself must decode on the Rust side too (after 16-bit quantisation).
         let pcm: Vec<f32> = wav[44..]

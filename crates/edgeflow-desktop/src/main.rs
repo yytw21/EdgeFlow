@@ -982,26 +982,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                         } else if RC_T0_SYNC.contains(x, y) {
                             silent_sync_devices();
                         } else if RC_T0_SWAP.contains(x, y) {
-                            {
-                                let mut guard_g = a.lock().unwrap_or_else(PoisonError::into_inner);
-                                let g = &mut *guard_g;
-                                std::mem::swap(&mut g.left_name, &mut g.right_name);
-                                std::mem::swap(&mut g.left_serial, &mut g.right_serial);
-                                std::mem::swap(&mut g.left_rtt_ms, &mut g.right_rtt_ms);
-                                std::mem::swap(&mut g.left_tier, &mut g.right_tier);
-                                std::mem::swap(&mut g.left_session, &mut g.right_session);
-                                std::mem::swap(&mut g.left_session, &mut g.right_session);
-                                std::mem::swap(&mut g.left_serial, &mut g.right_serial);
-                                std::mem::swap(&mut g.left_ip, &mut g.right_ip);
-                                std::mem::swap(&mut g.left_tier, &mut g.right_tier);
-                                let mut guard_c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
-                                let c = &mut *guard_c;
-                                std::mem::swap(&mut c.topology.left_phone, &mut c.topology.right_phone);
-                                std::mem::swap(&mut c.left_conn, &mut c.right_conn);
-                                drop(guard_c);
-                                refresh_primary_audio_target(g);
-                                persist_config(g);
-                            }
+                            swap_sides(&mut lock(a));
                             set_toast("已互换左右两侧手机位置");
                         } else if RC_T0_QR_L2.contains(x, y) {
                             let (qr_payload, _pass) = edgelink_pc::start_wireless_adb_qr_wizard();
@@ -1181,6 +1162,33 @@ fn selection_summary(g: &AppState) -> String {
     }
 }
 
+/// Swaps the two sides: everything that describes "the phone on the left/right" moves together,
+/// and the live sessions are told their new side so RTT, latency, tier and teardown follow them.
+fn swap_sides(g: &mut AppState) {
+    std::mem::swap(&mut g.left_name, &mut g.right_name);
+    std::mem::swap(&mut g.left_serial, &mut g.right_serial);
+    std::mem::swap(&mut g.left_ip, &mut g.right_ip);
+    std::mem::swap(&mut g.left_tier, &mut g.right_tier);
+    std::mem::swap(&mut g.left_rtt_ms, &mut g.right_rtt_ms);
+    std::mem::swap(&mut g.left_selected, &mut g.right_selected);
+    std::mem::swap(&mut g.left_session, &mut g.right_session);
+    if let Some(s) = &g.left_session {
+        s.slot.store(0, Ordering::Release);
+    }
+    if let Some(s) = &g.right_session {
+        s.slot.store(1, Ordering::Release);
+    }
+    edgelink_pc::swap_metrics();
+    {
+        let mut c = lock(&g.hook_ctx);
+        let c = &mut *c;
+        std::mem::swap(&mut c.topology.left_phone, &mut c.topology.right_phone);
+        std::mem::swap(&mut c.left_conn, &mut c.right_conn);
+    }
+    refresh_primary_audio_target(g);
+    persist_config(g);
+}
+
 /// Card subtitle: RTT plus input latency percentiles once enough samples exist.
 fn online_meta(slot: usize, rtt_ms: f64) -> String {
     let (lat, _) = edgelink_pc::latency_summary(slot);
@@ -1270,22 +1278,7 @@ fn handle_web_action(cmd: &str) -> String {
         }
         "sync" => silent_sync_devices(),
         "swap" => {
-            {
-                let mut guard_g = a.lock().unwrap_or_else(PoisonError::into_inner);
-                let g = &mut *guard_g;
-                std::mem::swap(&mut g.left_name, &mut g.right_name);
-                std::mem::swap(&mut g.left_rtt_ms, &mut g.right_rtt_ms);
-                std::mem::swap(&mut g.left_session, &mut g.right_session);
-                                std::mem::swap(&mut g.left_serial, &mut g.right_serial);
-                                std::mem::swap(&mut g.left_ip, &mut g.right_ip);
-                                std::mem::swap(&mut g.left_tier, &mut g.right_tier);
-                let mut guard_c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
-                let c = &mut *guard_c;
-                std::mem::swap(&mut c.topology.left_phone, &mut c.topology.right_phone);
-                std::mem::swap(&mut c.left_conn, &mut c.right_conn);
-                drop(guard_c);
-                refresh_primary_audio_target(g);
-            }
+            swap_sides(&mut lock(a));
             set_toast("已互换左右两侧手机位置");
         }
         "primary_left" => toggle_device_selection(0),

@@ -2,6 +2,7 @@ package com.edgeflow.app.pairing
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -40,5 +41,34 @@ class AcousticDecoderTest {
         // Data tones of "907214" as produced by edgeflow_protocol::acoustic::code_to_tones.
         assertEquals("907214", AcousticDecoder.tonesToCode(listOf(11, 1, 9, 1, 3, 8, 7)))
         assertNull(AcousticDecoder.tonesToCode(listOf(11, 1, 9, 1, 3, 8, 6)))
+    }
+}
+
+class AcousticEncoderTest {
+
+    private fun readPcm(name: String): ShortArray {
+        val wav = javaClass.classLoader!!.getResourceAsStream(name)!!.readBytes()
+        val bb = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
+        return ShortArray((wav.size - 44) / 2) { bb.getShort(44 + it * 2) }
+    }
+
+    /** The phone plays what the PC decodes: Kotlin must render the same samples as Rust. */
+    @Test
+    fun matchesRustEncoderSampleBySample() {
+        val rust = readPcm("acoustic_phone_152574_clean.wav")
+        val ours = AcousticEncoder.toPcm16(AcousticEncoder.encodeFrame("152574", 48_000, AcousticDecoder.BAND_PHONE_TO_PC)!!)
+        assertEquals(rust.size, ours.size)
+        var maxDiff = 0
+        for (i in rust.indices) maxDiff = maxOf(maxDiff, kotlin.math.abs(rust[i] - ours[i]))
+        assertTrue("max sample difference $maxDiff", maxDiff <= 2)
+    }
+
+    @Test
+    fun phoneBandRoundTripAndBandsAreSeparate() {
+        val frame = AcousticEncoder.encodeFrame("152574", 48_000, AcousticDecoder.BAND_PHONE_TO_PC)!!
+        val twice = frame + frame
+        assertEquals("152574", AcousticDecoder(48_000, AcousticDecoder.BAND_PHONE_TO_PC).push(twice))
+        // The phone's own playback must never be decoded by the phone's PC-band listener.
+        assertNull(AcousticDecoder(48_000, AcousticDecoder.BAND_PC_TO_PHONE).push(twice))
     }
 }

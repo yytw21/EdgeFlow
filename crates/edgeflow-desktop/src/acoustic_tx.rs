@@ -1,13 +1,16 @@
-//! Plays the PC's pairing code as a near-ultrasonic loop while the pairing dialog is open
-//! (see `edgeflow_protocol::acoustic`). Uses winmm `PlaySoundW` with an in-memory WAV so no
-//! audio device handling is needed here.
+//! Acoustic pairing on the PC (see `edgeflow_protocol::acoustic`):
+//! - [`start`] / [`stop`]: loop the PC's code in the PC -> phone band through the speakers
+//!   (winmm `PlaySoundW` with an in-memory WAV).
+//! - [`listen`]: decode the phone's code from the default microphone in the phone -> PC band.
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
-use edgeflow_protocol::acoustic::{encode_frame, wav_pcm16_mono};
+use edgeflow_media_pc::audio::capture_microphone;
+use edgeflow_protocol::acoustic::{encode_frame, wav_pcm16_mono, AcousticDecoder, BAND_PHONE_TO_PC};
 
 #[link(name = "winmm")]
 extern "system" {
@@ -51,4 +54,31 @@ pub fn stop(token: u64) {
         }
         *g = None;
     }
+}
+
+/// Listens on the default microphone for the phone's code until the returned flag is set.
+/// `on_code` runs on the capture thread for every newly decoded code; `on_unavailable` runs once
+/// if no microphone can be opened.
+pub fn listen(on_code: impl Fn(String) + Send + 'static, on_unavailable: impl FnOnce() + Send + 'static) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    thread::spawn(move || {
+        let mut decoder: Option<(u32, AcousticDecoder)> = None;
+        let mut last: Option<String> = None;
+        let opened = capture_microphone(flag, |samples, rate| {
+            if decoder.as_ref().is_none_or(|(r, _)| *r != rate) {
+                decoder = Some((rate, AcousticDecoder::new_band(rate, BAND_PHONE_TO_PC)));
+            }
+            if let Some(code) = decoder.as_mut().and_then(|(_, d)| d.push(samples)) {
+                if last.as_deref() != Some(code.as_str()) {
+                    last = Some(code.clone());
+                    on_code(code);
+                }
+            }
+        });
+        if !opened {
+            on_unavailable();
+        }
+    });
+    stop
 }

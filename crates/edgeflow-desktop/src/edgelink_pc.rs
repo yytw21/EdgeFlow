@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -117,6 +117,10 @@ pub struct SlotSessionHandle {
     pub device_id: String,
     pub tx: SyncSender<(u8, Vec<u8>)>,
     pub alive: Arc<AtomicBool>,
+    /// Which side (0 = left, 1 = right) this session currently occupies. Worker threads read it on
+    /// every use, so swapping the sides in the UI re-routes RTT, latency stats, tier updates and
+    /// teardown without restarting the session.
+    pub slot: Arc<AtomicUsize>,
     control: Arc<TcpStream>,
     udp_sock: Arc<UdpSocket>,
     udp_tx: Arc<UdpSealer>,
@@ -324,7 +328,11 @@ fn on_session_ready(session: SecureSession, audio_ring: Arc<AudioClockRing>) {
 
 fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_ring: Arc<AudioClockRing>) {
     let SecureSession { info, mut writer, mut reader, udp_tx, mut udp_rx, control, .. } = session;
-    let target = if slot == 0 { ActiveScreen::LeftPhone } else { ActiveScreen::RightPhone };
+    let slot_cell = Arc::new(AtomicUsize::new(slot));
+    let cur = {
+        let c = slot_cell.clone();
+        move || c.load(Ordering::Acquire)
+    };
 
     let Ok(udp_sock) = bind_udp_with_vpn_bypass("0.0.0.0:0", Some(ip)) else {
         set_toast("无法创建 UDP 媒体通道");
@@ -344,6 +352,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
         device_id: info.device_id.clone(),
         tx: tx.clone(),
         alive: alive.clone(),
+        slot: slot_cell.clone(),
         control: Arc::new(control),
         udp_sock: udp_sock.clone(),
         udp_tx: udp_tx.clone(),
@@ -381,6 +390,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
     //    already taken the slot over.
     {
         let alive = alive.clone();
+        let cur = cur.clone();
         let hook_ctx = hook_ctx.clone();
         let name = info.name.clone();
         thread::spawn(move || {
@@ -390,17 +400,22 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
             let Some(a) = APP.get() else { return };
             let still_ours = {
                 let mut g = lock(a);
-                let slot_ref = if slot == 0 { &mut g.left_session } else { &mut g.right_session };
-                let ours = slot_ref.as_ref().is_some_and(|s| Arc::ptr_eq(&s.alive, &alive));
+                let g = &mut *g;
+                let mut ours = false;
+                for slot_ref in [&mut g.left_session, &mut g.right_session] {
+                    if slot_ref.as_ref().is_some_and(|s| Arc::ptr_eq(&s.alive, &alive)) {
+                        *slot_ref = None;
+                        ours = true;
+                    }
+                }
                 if ours {
-                    *slot_ref = None;
-                    refresh_primary_audio_target(&g);
+                    refresh_primary_audio_target(g);
                 }
                 ours
             };
             if still_ours {
-                release_cursor_if_on(&hook_ctx, target);
-                set_slot_conn(slot, PhoneDisplay::default(), None);
+                release_cursor_if_on(&hook_ctx, target_of(cur()));
+                set_slot_conn(cur(), PhoneDisplay::default(), None);
                 set_toast(&format!("{name} 已断开，等待自动重连"));
             }
         });
@@ -430,6 +445,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
     //    (never the big app lock), so it cannot be starved by UI work.
     {
         let alive = alive.clone();
+        let cur = cur.clone();
         let tx = tx.clone();
         let last_pong = last_pong_ms.clone();
         let hook_ctx = hook_ctx.clone();
@@ -448,7 +464,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                 }
                 let stale = now_ms().saturating_sub(last_pong.load(Ordering::Acquire));
                 if stale > WATCHDOG_STALE_MS {
-                    release_cursor_if_on(&hook_ctx, target);
+                    release_cursor_if_on(&hook_ctx, target_of(cur()));
                 }
                 if stale > WATCHDOG_STALE_MS * 3 {
                     handle.close(); // dead peer: let the supervisor reconnect
@@ -457,13 +473,14 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                 tick = tick.wrapping_add(1);
                 thread::sleep(Duration::from_millis(200));
             }
-            release_cursor_if_on(&hook_ctx, target);
+            release_cursor_if_on(&hook_ctx, target_of(cur()));
         });
     }
 
     // 3. Encrypted TCP reader
     {
         let alive = alive.clone();
+        let cur = cur.clone();
         let last_pong = last_pong_ms.clone();
         let tx = tx.clone();
         let handle = handle.clone();
@@ -485,14 +502,14 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                             // New phones answer t1 || t2 || t3 (their receive/send times) for clock sync.
                             let mut rtt_us = t4.saturating_sub(t1) as i64;
                             if let (Some(t2), Some(t3)) = (be(8), be(16)) {
-                                let mut m = lock(metrics(slot));
+                                let mut m = lock(metrics(cur()));
                                 m.clock.add(t1, t2, t3, t4);
                                 rtt_us = m.clock.last_rtt_us().unwrap_or(rtt_us);
                             }
                             let rtt = (rtt_us as f64 / 1000.0).clamp(0.01, 999.0);
                             if let Some(a) = APP.get() {
                                 if let Ok(mut g) = a.try_lock() {
-                                    if slot == 0 { g.left_rtt_ms = rtt } else { g.right_rtt_ms = rtt }
+                                    if cur() == 0 { g.left_rtt_ms = rtt } else { g.right_rtt_ms = rtt }
                                 }
                             }
                         }
@@ -509,7 +526,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                         if let Some(ev) = ReverseHidEvent::decode(&payload[8..]) {
                             injector.handle_event(ev);
                             let pts = u64::from_be_bytes(payload[..8].try_into().unwrap_or_default());
-                            record_hid_latency(slot, pts);
+                            record_hid_latency(cur(), pts);
                         }
                     }
                     TCP_VIDEO_JPEG => {
@@ -571,14 +588,14 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                         if matches!(tier.as_str(), "L0" | "L1" | "L2") {
                             if let Some(a) = APP.get() {
                                 let mut g = lock(a);
-                                if slot == 0 { g.left_tier = tier.clone() } else { g.right_tier = tier.clone() }
+                                if cur() == 0 { g.left_tier = tier.clone() } else { g.right_tier = tier.clone() }
                             }
-                            configure_slot_forward_hid(slot, ip, &tier, w_px, h_px, tx.clone(), alive.clone());
+                            configure_slot_forward_hid(cur(), ip, &tier, w_px, h_px, tx.clone(), alive.clone());
                         }
                     }
                     TCP_ADB_PORT_REPORT => {
                         if let Ok(port) = String::from_utf8_lossy(&payload).trim().parse::<u16>() {
-                            revive_l2_daemon(slot, ip, port, w_px, h_px, tx.clone(), alive.clone());
+                            revive_l2_daemon(cur(), ip, port, w_px, h_px, tx.clone(), alive.clone());
                         }
                     }
                     _ => {}
@@ -592,6 +609,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
     //    from this phone or fail authentication are dropped.
     {
         let alive = alive.clone();
+        let cur = cur.clone();
         thread::spawn(move || {
             let dest = SocketAddr::new(IpAddr::V4(ip), EDGEFLOW_UDP_PORT);
             let mut injector = SubPixelInjector::new();
@@ -613,7 +631,7 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                     STREAM_HID_REVERSE => {
                         if let Some(ev) = ReverseHidEvent::decode(&payload) {
                             injector.handle_event(ev);
-                            record_hid_latency(slot, hdr.pts_us);
+                            record_hid_latency(cur(), hdr.pts_us);
                         }
                     }
                     STREAM_AUDIO_PCM => {
@@ -633,6 +651,18 @@ fn release_cursor_if_on(hook_ctx: &Arc<Mutex<HookContext>>, target: ActiveScreen
     if ctx.topology.active == target {
         ctx.force_return_to_pc_now();
     }
+}
+
+fn target_of(slot: usize) -> ActiveScreen {
+    if slot == 0 { ActiveScreen::LeftPhone } else { ActiveScreen::RightPhone }
+}
+
+/// Swaps per-side latency statistics and clock sync (called with the UI's left/right swap).
+pub fn swap_metrics() {
+    let (a, b) = (metrics(0), metrics(1));
+    let mut ga = lock(a);
+    let mut gb = lock(b);
+    std::mem::swap(&mut *ga, &mut *gb);
 }
 
 fn set_slot_conn(slot: usize, disp: PhoneDisplay, conn: Option<DeviceConn>) {

@@ -268,3 +268,154 @@ pub fn spawn_wasapi_loopback_to_phone(
         }
     });
 }
+
+const IID_IAUDIO_CLIENT2: GUID = GUID { Data1: 0x7267_78CD, Data2: 0xF60A, Data3: 0x4EDA, Data4: [0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA] };
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
+}
+
+#[repr(C)]
+struct AudioClientProperties {
+    cb_size: u32,
+    is_offload: i32,
+    category: i32,
+    options: u32,
+}
+
+unsafe fn com_release(p: *mut c_void) {
+    if !p.is_null() {
+        let vt = *(p as *const *const *const c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+        release(p);
+    }
+}
+
+/// Captures the default microphone (shared mode, mixed down to mono f32) until `stop` is set,
+/// calling `on_samples(samples, sample_rate)` for every packet. Asks for RAW mode where the driver
+/// supports it so voice-processing effects do not low-pass away the near-ultrasonic band.
+/// Returns false if no microphone could be opened. Every COM object is released on exit.
+pub fn capture_microphone(stop: Arc<AtomicBool>, mut on_samples: impl FnMut(&[f32], u32)) -> bool {
+    unsafe {
+        let hr = CoInitializeEx(null_mut(), 0);
+        let com_owned = hr >= 0;
+        if hr < 0 && hr != -2147417850 {
+            return false;
+        }
+        let mut enumerator: *mut c_void = null_mut();
+        let mut dev: *mut c_void = null_mut();
+        let mut ac: *mut c_void = null_mut();
+        let mut cap: *mut c_void = null_mut();
+        let mut mix_ptr: *mut WAVEFORMATEX = null_mut();
+        let mut started = false;
+
+        let ok = 'run: {
+            if CoCreateInstance(&CLSID_MMDEVICE_ENUMERATOR, null_mut(), 0x17, &IID_IMMDEVICE_ENUMERATOR, &mut enumerator) < 0 || enumerator.is_null() {
+                break 'run false;
+            }
+            let ev = *(enumerator as *const *const *const c_void);
+            let get_def: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*ev.add(4));
+            // eCapture = 1, eConsole = 0
+            if get_def(enumerator, 1, 0, &mut dev) < 0 || dev.is_null() {
+                break 'run false;
+            }
+            let dv = *(dev as *const *const *const c_void);
+            let activate: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*dv.add(3));
+            let mut is_client2 = true;
+            if activate(dev, &IID_IAUDIO_CLIENT2, 0x17, null_mut(), &mut ac) < 0 || ac.is_null() {
+                is_client2 = false;
+                ac = null_mut();
+                if activate(dev, &IID_IAUDIO_CLIENT, 0x17, null_mut(), &mut ac) < 0 || ac.is_null() {
+                    break 'run false;
+                }
+            }
+            let acv = *(ac as *const *const *const c_void);
+            let init: unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> i32 = std::mem::transmute(*acv.add(3));
+            let get_mix: unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> i32 = std::mem::transmute(*acv.add(8));
+            let start: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*acv.add(10));
+            let get_svc: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 = std::mem::transmute(*acv.add(14));
+            if is_client2 {
+                // AUDCLNT_STREAMOPTIONS_RAW; failure (no raw support) is fine.
+                let set_props: unsafe extern "system" fn(*mut c_void, *const AudioClientProperties) -> i32 = std::mem::transmute(*acv.add(16));
+                let props = AudioClientProperties { cb_size: std::mem::size_of::<AudioClientProperties>() as u32, is_offload: 0, category: 0, options: 1 };
+                let _ = set_props(ac, &props);
+            }
+            if get_mix(ac, &mut mix_ptr) < 0 || mix_ptr.is_null() {
+                break 'run false;
+            }
+            let mix = std::ptr::read_unaligned(mix_ptr);
+            let ch = (mix.nChannels as usize).max(1);
+            let sr = mix.nSamplesPerSec;
+            let bps = mix.wBitsPerSample;
+            let is_float = mix.wFormatTag == 3 || (mix.wFormatTag == 0xFFFE && bps == 32);
+            if !(is_float || bps == 16) {
+                break 'run false;
+            }
+            if init(ac, 0, 0, 2_000_000, 0, mix_ptr, null_mut()) < 0 {
+                break 'run false;
+            }
+            if get_svc(ac, &IID_IAUDIO_CAPTURE_CLIENT, &mut cap) < 0 || cap.is_null() {
+                break 'run false;
+            }
+            let cv = *(cap as *const *const *const c_void);
+            let get_buf: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64) -> i32 = std::mem::transmute(*cv.add(3));
+            let rel_buf: unsafe extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(*cv.add(4));
+            let next_pkt: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(*cv.add(5));
+            if start(ac) < 0 {
+                break 'run false;
+            }
+            started = true;
+
+            let mut mono: Vec<f32> = Vec::with_capacity(4096);
+            while !stop.load(Ordering::Acquire) {
+                let mut frames_ready: u32 = 0;
+                if next_pkt(cap, &mut frames_ready) < 0 {
+                    break;
+                }
+                while frames_ready > 0 {
+                    let mut ptr: *mut u8 = null_mut();
+                    let (mut n, mut flags) = (0u32, 0u32);
+                    if get_buf(cap, &mut ptr, &mut n, &mut flags, null_mut(), null_mut()) < 0 {
+                        break;
+                    }
+                    mono.clear();
+                    let frames = n as usize;
+                    if (flags & 2) != 0 || ptr.is_null() {
+                        mono.resize(frames, 0.0); // AUDCLNT_BUFFERFLAGS_SILENT
+                    } else if is_float {
+                        let f = ptr as *const f32;
+                        mono.extend((0..frames).map(|i| (0..ch).map(|c| *f.add(i * ch + c)).sum::<f32>() / ch as f32));
+                    } else {
+                        let p = ptr as *const i16;
+                        mono.extend((0..frames).map(|i| (0..ch).map(|c| *p.add(i * ch + c) as f32 / 32768.0).sum::<f32>() / ch as f32));
+                    }
+                    let _ = rel_buf(cap, n);
+                    on_samples(&mono, sr);
+                    if next_pkt(cap, &mut frames_ready) < 0 {
+                        frames_ready = 0;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+
+        if started {
+            let acv = *(ac as *const *const *const c_void);
+            let stop_fn: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*acv.add(11));
+            stop_fn(ac);
+        }
+        if !mix_ptr.is_null() {
+            CoTaskMemFree(mix_ptr as *mut c_void);
+        }
+        com_release(cap);
+        com_release(ac);
+        com_release(dev);
+        com_release(enumerator);
+        if com_owned {
+            CoUninitialize();
+        }
+        ok
+    }
+}

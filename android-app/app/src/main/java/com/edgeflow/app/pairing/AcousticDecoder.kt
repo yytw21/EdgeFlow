@@ -8,10 +8,14 @@ import kotlin.math.cos
  * `crates/edgeflow-protocol/src/acoustic.rs` (see that file for the frame format and rationale),
  * tested against a WAV fixture produced by the Rust encoder. Pure Kotlin, no Android types.
  */
-class AcousticDecoder(sampleRate: Int) {
+class AcousticDecoder(sampleRate: Int, private val baseHz: Double = BAND_PC_TO_PHONE) {
 
     companion object {
-        const val TONE_BASE_HZ = 17_500.0
+        /** PC -> phone band (the phone listens here). */
+        const val BAND_PC_TO_PHONE = 17_500.0
+        /** Phone -> PC band (the phone plays here); 250 Hz guard to the other band. */
+        const val BAND_PHONE_TO_PC = 15_875.0
+        const val TONE_BASE_HZ = BAND_PC_TO_PHONE
         const val TONE_STEP_HZ = 125.0
         const val NUM_TONES = 12
         private const val DATA_TONES = 11
@@ -24,7 +28,7 @@ class AcousticDecoder(sampleRate: Int) {
         private const val SMOOTH_HOPS = 3
         private const val CONFIRMATIONS = 2
 
-        fun toneHz(index: Int): Double = TONE_BASE_HZ + TONE_STEP_HZ * index
+        fun toneHz(index: Int, base: Double = BAND_PC_TO_PHONE): Double = base + TONE_STEP_HZ * index
 
         fun checkDigit(d: IntArray): Int = d.indices.sumOf { d[it] * CHECK_WEIGHTS[it] } % 10
 
@@ -50,7 +54,7 @@ class AcousticDecoder(sampleRate: Int) {
     private val win = sampleRate * WINDOW_MS / 1000
     private val hop = sampleRate * HOP_MS / 1000
     private val window = FloatArray(win) { (0.5 - 0.5 * cos(2 * PI * it / (win - 1))).toFloat() }
-    private val coeffs = FloatArray(NUM_TONES) { (2 * cos(2 * PI * toneHz(it) / sampleRate)).toFloat() }
+    private val coeffs = FloatArray(NUM_TONES) { (2 * cos(2 * PI * toneHz(it, baseHz) / sampleRate)).toFloat() }
     private val buf = FloatArray(win)
     private var filled = 0
     private val history = Array(SMOOTH_HOPS) { FloatArray(NUM_TONES) }
