@@ -105,6 +105,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F5F8FF"))
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val ipChip = TextView(this).apply {
@@ -116,7 +117,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showTrustedPcsDialog() }
         }
         val scanChip = TextView(this).apply {
-            text = "📷 扫码连接"
+            text = "📷 扫码"
             setTextColor(Color.WHITE)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
@@ -747,32 +748,53 @@ class MainActivity : AppCompatActivity() {
             statusLine.text = "跨屏拖拽经加密会话传输，连接电脑后即可使用"
         })
 
-        inner.addView(syncCard("L1 免开发者选项光标", "开启 EdgeFlow 无障碍服务即可显示悬浮鼠标", "去开启") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Throwable) {}
+        inner.addView(syncCard("增强控制（可选）", "不影响连接。开启后电脑能更顺手地控制这台手机", "设置") {
+            showEnhancedControlDialog()
         })
+    }
 
-        inner.addView(syncCard("L1 无线键盘输入法", "启用 EdgeFlow 输入法，免 ADB 接收电脑打字", "去启用") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
-            } catch (_: Throwable) {}
-        })
-
-        inner.addView(syncCard("自动保持无线调试 (可选)", "开启后会定期重新打开系统无线调试；默认关闭，会扩大攻击面", "切换") {
-            val prefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
-            val on = !prefs.getBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, false)
-            prefs.edit().putBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, on).apply()
-            statusLine.text = if (on) "已开启自动保持无线调试" else "已关闭自动保持无线调试"
-        })
-
-        inner.addView(syncCard("L2 无线调试扫码激活", "前往开发者选项 → 无线调试，扫描电脑端二维码", "去扫码") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-            } catch (_: Throwable) {
-                try { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) } catch (_: Throwable) {}
+    /** Optional control upgrades (L1 cursor, keyboard IME, L2 wireless debugging), in one place. */
+    private fun showEnhancedControlDialog() {
+        val prefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
+        val imeOn = try {
+            val enabled = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+            enabled.contains(packageName)
+        } catch (_: Throwable) { false }
+        val tier = EdgeFlowConnectionService.currentHidTier()
+        val autoAdb = prefs.getBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, false)
+        fun mark(on: Boolean) = if (on) "✅ 已开启" else "未开启"
+        fun item(title: String, sub: String): CharSequence {
+            val sb = android.text.SpannableStringBuilder(title).append("\n").append(sub)
+            sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, title.length, 0)
+            val from = title.length + 1
+            sb.setSpan(android.text.style.RelativeSizeSpan(0.8f), from, sb.length, 0)
+            sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor("#9AA6BD")), from, sb.length, 0)
+            return sb
+        }
+        val items = arrayOf(
+            item("悬浮光标（L1）· ${mark(EdgeFlowConnectionService.isAccessibilityActive)}", "开启 EdgeFlow 无障碍服务后显示鼠标指针"),
+            item("电脑键盘打字 · ${mark(imeOn)}", "启用 EdgeFlow 输入法，接收电脑键盘输入"),
+            item("原生光标（L2）· ${mark(tier == "L2")}", "电脑点「无线扫码激活 L2」，再在 开发者选项 → 无线调试 → 使用二维码配对设备 中扫码"),
+            item("自动保持无线调试 · ${if (autoAdb) "开" else "关"}", "无线调试被系统关掉时自动重开；会扩大攻击面，默认关闭"),
+        )
+        AlertDialog.Builder(this)
+            .setTitle("增强控制（可选）")
+            .setItems(items) { _, which ->
+                fun open(action: String) = try { startActivity(android.content.Intent(action)) } catch (_: Throwable) {
+                    try { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) } catch (_: Throwable) {}
+                }
+                when (which) {
+                    0 -> open(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    1 -> open(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)
+                    2 -> open(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                    3 -> {
+                        prefs.edit().putBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, !autoAdb).apply()
+                        statusLine.text = if (!autoAdb) "已开启自动保持无线调试" else "已关闭自动保持无线调试"
+                    }
+                }
             }
-        })
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     private fun showTrustedPcsDialog() {
@@ -781,7 +803,7 @@ class MainActivity : AppCompatActivity() {
         if (pcs.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("设备信任")
-                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。电脑首次连接时，双方会同时弹出 6 位一次性验证码，互相输入并确认后才会建立连接。")
+                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。点右上角「扫码连接」，扫描电脑 EdgeFlow「扫码连接手机」显示的二维码，再在电脑上点「确认设备」即可。")
                 .setPositiveButton("好", null)
                 .show()
             return
@@ -792,7 +814,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels.toTypedArray()) { _, which ->
                 val pc = pcs[which]
                 AlertDialog.Builder(this)
-                    .setMessage("移除对 ${pc.name} 的信任？下次连接需重新双端验证。")
+                    .setMessage("移除对 ${pc.name} 的信任？下次连接需重新扫码配对。")
                     .setPositiveButton("移除") { _, _ ->
                         EdgeLinkCrypto.forgetTrusted(this, pc.deviceId)
                         statusLine.text = "已移除 ${pc.name} 的信任"
