@@ -145,6 +145,19 @@ class EdgeFlowConnectionService : Service() {
             return text
         }
 
+        /** What the phone UI shows about the link to the PC. */
+        data class LinkStatus(val connected: Boolean, val pcName: String, val tier: String, val sinceMs: Long)
+
+        fun linkStatus(): LinkStatus {
+            val svc = instance
+            val s = svc?.active
+            return if (svc != null && s != null && s.alive) {
+                LinkStatus(true, s.pcName, currentHidTier(), svc.connectedAt)
+            } else {
+                LinkStatus(false, "", currentHidTier(), 0L)
+            }
+        }
+
         /** Opt-in: keep re-enabling wireless debugging (needs WRITE_SECURE_SETTINGS). Off by default. */
         const val PREF_AUTO_ADB_WIFI = "auto_revive_adb_wifi"
 
@@ -375,6 +388,8 @@ class EdgeFlowConnectionService : Service() {
     private var active: Session? = null
     @Volatile
     private var activePcStatic: ByteArray? = null
+    @Volatile
+    private var connectedAt = 0L
     /** Text last synced in either direction; a clipboard change equal to it is not echoed back. */
     @Volatile
     private var lastClip: String? = null
@@ -633,6 +648,7 @@ class EdgeFlowConnectionService : Service() {
             active?.close()
             active = s
             activePcStatic = hs.pcStatic
+            connectedAt = System.currentTimeMillis()
             sock.soTimeout = 0
             onStatusChanged?.invoke(true, hs.pcName, null, currentHidTier())
             val ticket = scanTicket

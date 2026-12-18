@@ -50,6 +50,14 @@ class MainActivity : AppCompatActivity() {
     private var inLandscapeTouchpad = false
     private var lastBackPressMs = 0L
     private lateinit var statusLine: TextView
+    private val linkUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private var refreshLink: () -> Unit = {}
+    private val linkTicker = object : Runnable {
+        override fun run() {
+            refreshLink()
+            linkUi.postDelayed(this, 1000)
+        }
+    }
     private lateinit var kbdHintBanner: TextView
     private var openCameraViewfinder: (() -> Unit)? = null
     private var closeCameraViewfinder: (() -> Unit)? = null
@@ -97,7 +105,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(11), dp(16), dp(11))
         }
         val dot = View(this).apply {
-            background = pillBg("#22C55E", 10)
+            background = pillBg("#64748B", 10)
             layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(10) }
         }
         val brand = TextView(this).apply {
@@ -116,30 +124,85 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener { showTrustedPcsDialog() }
         }
-        val scanChip = TextView(this).apply {
-            text = "📷 扫码"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            background = pillBg("#2563EB", 12)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-            setOnClickListener { startActivity(android.content.Intent(this@MainActivity, ScanPairActivity::class.java)) }
-        }
-        topBar.addView(dot); topBar.addView(brand); topBar.addView(scanChip); topBar.addView(ipChip)
+        topBar.addView(dot); topBar.addView(brand); topBar.addView(ipChip)
         root.addView(topBar)
 
-        EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, tier ->
-            runOnUiThread {
-                if (connected) {
-                    dot.background = pillBg("#22C55E", 10)
-                    statusLine.text = "EdgeLink/3 端到端加密已连接：$pcName · 光标等级 $tier"
-                } else {
-                    dot.background = pillBg("#F59E0B", 10)
-                    statusLine.text = "等待电脑连接 · 新电脑请点右上角「扫码连接」 ($tier)"
+        // Connection status card: always shows whether a PC is connected (statusLine below is for
+        // short-lived messages and gets overwritten by actions).
+        val linkCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        val linkDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(14) }
+        }
+        val linkTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val linkTitle = TextView(this).apply { textSize = 16f; typeface = Typeface.DEFAULT_BOLD; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        val linkSub = TextView(this).apply { textSize = 12f; setPadding(0, dp(3), 0, 0) }
+        linkTexts.addView(linkTitle); linkTexts.addView(linkSub)
+        val linkAction = TextView(this).apply {
+            text = "扫码连接"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#2563EB", 14)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) }
+            setOnClickListener { startActivity(android.content.Intent(this@MainActivity, ScanPairActivity::class.java)) }
+        }
+        linkCard.addView(linkDot); linkCard.addView(linkTexts); linkCard.addView(linkAction)
+        var lastConnected: Boolean? = null
+        refreshLink = {
+            val st = EdgeFlowConnectionService.linkStatus()
+            val tierText = when (st.tier) { "L2" -> "原生光标 L2"; "L1" -> "兼容光标 L1"; else -> "基础模式 L0" }
+            if (st.connected) {
+                val secs = ((System.currentTimeMillis() - st.sinceMs) / 1000).coerceAtLeast(0)
+                val dur = when {
+                    secs < 60 -> "刚刚连接"
+                    secs < 3600 -> "已连接 ${secs / 60} 分钟"
+                    else -> "已连接 ${secs / 3600} 小时 ${secs % 3600 / 60} 分"
                 }
+                linkTitle.text = "已连接 · ${st.pcName}"
+                linkSub.text = "端到端加密 · $tierText · $dur"
+            } else {
+                linkTitle.text = "未连接电脑"
+                linkSub.text = "电脑打开 EdgeFlow 后会自动连接；新电脑请点「扫码连接」"
+            }
+            if (lastConnected != st.connected) {
+                lastConnected = st.connected
+                if (st.connected) {
+                    linkCard.background = pillBg("#0E2A1B", 18, "#1F7A45")
+                    linkDot.background = pillBg("#22C55E", 7, "#86EFAC", 2)
+                    linkTitle.setTextColor(Color.parseColor("#4ADE80"))
+                    linkSub.setTextColor(Color.parseColor("#9FC9B0"))
+                    dot.background = pillBg("#22C55E", 10)
+                    linkAction.visibility = View.GONE
+                } else {
+                    linkCard.background = pillBg("#2A200C", 18, "#8A5A12")
+                    linkDot.background = pillBg("#F59E0B", 7, "#FCD34D", 2)
+                    linkTitle.setTextColor(Color.parseColor("#FBBF24"))
+                    linkSub.setTextColor(Color.parseColor("#CDB78E"))
+                    dot.background = pillBg("#F59E0B", 10)
+                    linkAction.visibility = View.VISIBLE
+                }
+            }
+        }
+        root.addView(linkCard)
+        refreshLink()
+
+        EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, _ ->
+            runOnUiThread {
+                refreshLink()
+                statusLine.text = if (connected) "已连接到 $pcName" else "与电脑的连接已断开，等待自动重连…"
             }
         }
 
@@ -815,7 +878,7 @@ class MainActivity : AppCompatActivity() {
         if (pcs.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("设备信任")
-                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。点右上角「扫码连接」，扫描电脑 EdgeFlow「扫码连接手机」显示的二维码，再在电脑上点「确认设备」即可。")
+                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。点主页的「扫码连接」，扫描电脑 EdgeFlow「扫码连接手机」显示的二维码，再在电脑上点「确认设备」即可。")
                 .setPositiveButton("好", null)
                 .show()
             return
@@ -866,6 +929,17 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 100)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        linkUi.removeCallbacks(linkTicker)
+        linkUi.post(linkTicker)
+    }
+
+    override fun onPause() {
+        linkUi.removeCallbacks(linkTicker)
+        super.onPause()
     }
 
     override fun onDestroy() {
