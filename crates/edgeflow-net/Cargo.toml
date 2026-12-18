@@ -6,3 +6,5 @@ description = "EdgeFlow 2.0 network layer: IP_UNICAST_IF VPN bypass, multi-link 
 
 [dependencies]
 edgeflow-protocol = { path = "../edgeflow-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

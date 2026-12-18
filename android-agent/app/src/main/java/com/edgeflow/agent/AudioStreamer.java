@@ -6,6 +6,7 @@ import android.media.MediaRecorder;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 
@@ -93,7 +94,8 @@ public final class AudioStreamer {
     }
 
     private void serveLoop() {
-        try (ServerSocket server = new ServerSocket(port)) {
+        // Loopback only: reachable via "adb forward", never from the LAN.
+        try (ServerSocket server = new ServerSocket(port, 2, InetAddress.getLoopbackAddress())) {
             server.setReuseAddress(true);
             System.out.println("[AudioStreamer] Listening on port " + port);
             while (running) {

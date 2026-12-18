@@ -1,5 +1,5 @@
 //! Dynamic path resolution & persistent user configuration (%APPDATA%\EdgeFlow\config.ini).
-//! Eliminates all hardcoded machine paths, IP addresses, and phone model names.
+//! No machine-specific paths, IP addresses or phone models are hardcoded.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +13,12 @@ pub struct EdgeFlowConfig {
     pub right_selected: bool,
     pub phone_to_pc_audio: bool,
     pub pc_to_phone_audio: bool,
+    /// Ask for the two-sided one-time codes on every connection, not only the first pairing.
+    pub always_verify: bool,
+    /// Play the pairing code as near-ultrasound (phone fills it in automatically).
+    pub acoustic_pairing: bool,
+    /// Copying text on either side puts it on the other side's clipboard.
+    pub clipboard_sync: bool,
 }
 
 impl Default for EdgeFlowConfig {
@@ -24,6 +30,9 @@ impl Default for EdgeFlowConfig {
             right_selected: false,
             phone_to_pc_audio: true,
             pc_to_phone_audio: false,
+            always_verify: false,
+            acoustic_pairing: false,
+            clipboard_sync: true,
         }
     }
 }
@@ -54,6 +63,9 @@ impl EdgeFlowConfig {
         if let Some(v) = map.get("right_selected") { cfg.right_selected = v == "true"; }
         if let Some(v) = map.get("phone_to_pc_audio") { cfg.phone_to_pc_audio = v == "true"; }
         if let Some(v) = map.get("pc_to_phone_audio") { cfg.pc_to_phone_audio = v == "true"; }
+        if let Some(v) = map.get("always_verify") { cfg.always_verify = v == "true"; }
+        if let Some(v) = map.get("acoustic_pairing") { cfg.acoustic_pairing = v == "true"; }
+        if let Some(v) = map.get("clipboard_sync") { cfg.clipboard_sync = v == "true"; }
         if !cfg.left_selected && !cfg.right_selected {
             cfg.left_selected = true;
         }
@@ -66,13 +78,16 @@ impl EdgeFlowConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "left_serial={}\nright_serial={}\nleft_selected={}\nright_selected={}\nphone_to_pc_audio={}\npc_to_phone_audio={}\n",
+            "left_serial={}\nright_serial={}\nleft_selected={}\nright_selected={}\nphone_to_pc_audio={}\npc_to_phone_audio={}\nalways_verify={}\nacoustic_pairing={}\nclipboard_sync={}\n",
             self.left_serial,
             self.right_serial,
             self.left_selected,
             self.right_selected,
             self.phone_to_pc_audio,
             self.pc_to_phone_audio,
+            self.always_verify,
+            self.acoustic_pairing,
+            self.clipboard_sync,
         );
         let _ = fs::write(path, body);
     }
@@ -107,7 +122,6 @@ pub fn find_adb() -> String {
         candidates.push(PathBuf::from(local).join("Android").join("Sdk").join("platform-tools").join("adb.exe"));
     }
     candidates.push(app_root().join("platform-tools").join("adb.exe"));
-    candidates.push(PathBuf::from(r"E:\Android\Sdk\platform-tools\adb.exe"));
 
     for p in candidates {
         if p.exists() {

@@ -22,7 +22,7 @@ impl CameraFrameHub {
     pub fn push_jpeg(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             self.active.store(0, Ordering::Release);
-            let mut g = self.frame.lock().unwrap();
+            let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
             g.0 = g.0.wrapping_add(1);
             g.1.clear();
             self.cvar.notify_all();
@@ -33,7 +33,7 @@ impl CameraFrameHub {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
         self.active.store(now_ms, Ordering::Release);
-        let mut g = self.frame.lock().unwrap();
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = g.0.wrapping_add(1);
         g.1.resize(bytes.len(), 0);
         g.1.copy_from_slice(bytes);
@@ -60,6 +60,31 @@ pub fn cam_hub() -> Arc<CameraFrameHub> {
     CAM_HUB.get_or_init(CameraFrameHub::new).clone()
 }
 
+/// Per-launch random token. The local panel only works for pages served by this process, so a
+/// malicious website cannot drive it (CSRF) or read it via DNS rebinding.
+fn session_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        edgeflow_protocol::edgelink::bytes_to_hex(&edgeflow_protocol::secure::random_bytes::<16>())
+    })
+}
+
+fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn respond(s: &mut std::net::TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(hdr.as_bytes());
+    let _ = s.write_all(body);
+}
+
 pub fn spawn_web_ui_server(get_state: StateJsonFn, on_action: ActionFn) {
     let hub = cam_hub();
     thread::spawn(move || {
@@ -80,41 +105,44 @@ fn handle_http(mut s: std::net::TcpStream, get_state: StateJsonFn, on_action: Ac
     if n == 0 { return; }
     let req = String::from_utf8_lossy(&req_buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    if path == "/" || path.starts_with("/index") {
-        let body = UI_HTML.as_bytes();
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(body);
-    } else if path == "/api/state" {
-        let json = get_state();
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            json.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(json.as_bytes());
-    } else if let Some(cmd) = path.strip_prefix("/api/action/") {
+    // DNS-rebinding defence: only our own origin is served.
+    let host_ok = matches!(header(&req, "Host"), Some("127.0.0.1:27280") | Some("localhost:27280"));
+    if !host_ok {
+        respond(&mut s, "421 Misdirected Request", "text/plain", b"");
+        return;
+    }
+    let token = session_token();
+    let token_ok = header(&req, "X-EdgeFlow-Token") == Some(token)
+        || query.split('&').any(|kv| kv == format!("t={token}"));
+
+    if method == "GET" && (path == "/" || path.starts_with("/index")) {
+        let html = UI_HTML.replace("__EF_TOKEN__", token);
+        respond(&mut s, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+        return;
+    }
+    if !token_ok {
+        respond(&mut s, "403 Forbidden", "text/plain", b"");
+        return;
+    }
+    if method == "GET" && path == "/api/state" {
+        respond(&mut s, "200 OK", "application/json; charset=utf-8", get_state().as_bytes());
+    } else if let Some(cmd) = path.strip_prefix("/api/action/").filter(|_| method == "POST") {
         let res = on_action(cmd);
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            res.len()
-        );
-        let _ = s.write_all(hdr.as_bytes());
-        let _ = s.write_all(res.as_bytes());
-    } else if path.starts_with("/cam.mjpg") {
+        respond(&mut s, "200 OK", "application/json; charset=utf-8", res.as_bytes());
+    } else if method == "GET" && path == "/cam.mjpg" {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=edgeflowframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         if s.write_all(hdr.as_bytes()).is_err() { return; }
         let mut last_seq = 0u64;
         loop {
             let jpg = {
-                let mut g = hub.frame.lock().unwrap();
+                let mut g = hub.frame.lock().unwrap_or_else(|e| e.into_inner());
                 while g.0 == last_seq {
-                    g = hub.cvar.wait(g).unwrap();
+                    g = hub.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
                 last_seq = g.0;
                 g.1.clone()
@@ -137,20 +165,25 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
 <title>EdgeFlow 2.0</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --sidebar: #11151f;
-    --card: #161b27;
-    --card-hover: #1c2333;
-    --border: rgba(255,255,255,0.07);
+    --bg: #f4f6fa;
+    --sidebar: #ffffff;
+    --card: #ffffff;
+    --card-hover: #f8fafd;
+    --border: #e2e7ee;
+    --border-hover: #bfcbdc;
     --blue: #2563eb;
-    --cyan: #38bdf8;
-    --green: #22c55e;
-    --text: #f1f5f9;
-    --muted: #8b9bb4;
+    --blue-soft: #eff6ff;
+    --blue-soft-border: #bfdbfe;
+    --cyan: #0284c7;
+    --green: #16a34a;
+    --text: #0f172a;
+    --text-2: #475569;
+    --muted: #64748b;
+    --shadow: 0 1px 2px rgba(15,23,42,.06), 0 4px 12px rgba(15,23,42,.05);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
   body {
-    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
     background: var(--bg); color: var(--text);
     display: flex; height: 100vh; overflow: hidden;
   }
@@ -163,17 +196,19 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     font-size: 19px; font-weight: 700; letter-spacing: -0.3px;
   }
   .brand-dot {
-    width: 11px; height: 11px; border-radius: 50%;
-    background: linear-gradient(135deg, #38bdf8, #2563eb);
-    box-shadow: 0 0 12px rgba(56,189,248,0.7);
+    width: 22px; height: 22px; border-radius: 7px;
+    background: linear-gradient(180deg, #3b82f6, #2563eb) ;
+    box-shadow: inset 0 0 0 6px transparent, 0 2px 6px rgba(37,99,235,.35);
+    position: relative;
   }
-  .ver { font-size: 11px; color: var(--cyan); background: rgba(56,189,248,0.12); padding: 2px 7px; border-radius: 99px; font-weight: 600; }
+  .brand-dot::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #fff; }
+  .ver { font-size: 11px; color: var(--blue); background: var(--blue-soft); padding: 2px 7px; border-radius: 99px; font-weight: 600; }
   .nav-item {
     display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 12px;
     color: var(--muted); font-size: 14px; font-weight: 500; cursor: pointer; transition: all 0.18s ease;
   }
-  .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
-  .nav-item.active { background: linear-gradient(135deg, rgba(37,99,235,0.28), rgba(56,189,248,0.14)); color: #fff; border: 1px solid rgba(59,130,246,0.35); }
+  .nav-item:hover { background: #f3f5f9; color: var(--text); }
+  .nav-item.active { background: var(--blue-soft); color: #1d4ed8; font-weight: 600; box-shadow: inset 3px 0 0 var(--blue); }
   .main { flex: 1; padding: 26px 28px 18px; display: flex; flex-direction: column; overflow: hidden; }
   .page { display: none; flex: 1; flex-direction: column; gap: 18px; overflow-y: auto; }
   .page.active { display: flex; }
@@ -181,34 +216,34 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
   .sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
   .topo { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 16px; margin-top: 4px; }
   .dev-card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
     padding: 22px 14px; text-align: center; transition: all 0.22s ease; position: relative;
   }
   .dev-card.focused {
-    background: linear-gradient(180deg, rgba(37,99,235,0.18), rgba(22,27,39,0.95));
-    border-color: rgba(59,130,246,0.75); box-shadow: 0 0 24px rgba(37,99,235,0.22);
+    background: var(--blue-soft);
+    border-color: var(--blue); box-shadow: 0 4px 16px rgba(37,99,235,0.16);
   }
-  .status-dot { position: absolute; top: 14px; left: 16px; width: 8px; height: 8px; border-radius: 50%; background: #475569; }
-  .status-dot.online { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .pri-badge { position: absolute; top: 10px; right: 10px; font-size: 10.5px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: rgba(56,189,248,0.18); color: var(--cyan); border: 1px solid rgba(56,189,248,0.45); display: none; }
+  .status-dot { position: absolute; top: 14px; left: 16px; width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
+  .status-dot.online { background: var(--green); box-shadow: 0 0 0 3px rgba(22,163,74,.18); }
+  .pri-badge { position: absolute; top: 10px; right: 10px; font-size: 10.5px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: var(--blue-soft); color: #1d4ed8; border: 1px solid var(--blue-soft-border); display: none; }
   .dev-card.is-primary .pri-badge { display: inline-block; }
   .dev-card.clickable { cursor: pointer; }
-  .dev-card.clickable:hover { border-color: rgba(56,189,248,0.45); background: var(--card-hover); }
-  .seg { display: inline-flex; background: #10141e; border: 1px solid var(--border); border-radius: 12px; padding: 3px; gap: 3px; }
+  .dev-card.clickable:hover { border-color: var(--border-hover); background: var(--card-hover); }
+  .seg { display: inline-flex; background: #eef1f6; border: 1px solid var(--border); border-radius: 12px; padding: 3px; gap: 3px; }
   .seg-btn { border: none; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; padding: 6px 12px; border-radius: 9px; cursor: pointer; transition: .15s; }
   .seg-btn.active { background: var(--blue); color: #fff; }
-  .dev-icon { margin: 8px auto 14px; color: var(--cyan); }
+  .dev-icon { margin: 8px auto 14px; color: var(--blue); }
   .dev-title { font-size: 15px; font-weight: 600; }
   .dev-meta { font-size: 12px; color: var(--muted); margin-top: 5px; }
-  .dev-meta.ok { color: #4ade80; }
+  .dev-meta.ok { color: #15803d; }
   .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .pill-card {
     flex: 1; min-width: 190px; background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between;
+    border-radius: 14px; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; box-shadow: var(--shadow);
     cursor: pointer; transition: all 0.16s ease;
   }
-  .pill-card:hover { background: var(--card-hover); border-color: rgba(255,255,255,0.14); }
-  .switch { width: 40px; height: 22px; border-radius: 99px; background: #334155; position: relative; transition: 0.2s; flex-shrink: 0; }
+  .pill-card:hover { background: var(--card-hover); border-color: var(--border-hover); }
+  .switch { width: 40px; height: 22px; border-radius: 99px; position: relative; transition: 0.2s; flex-shrink: 0; background: #e2e8f0; box-shadow: inset 0 0 0 1px #cbd5e1; }
   .switch.on { background: var(--blue); }
   .switch::after {
     content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
@@ -218,13 +253,15 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
   .btn {
     padding: 11px 18px; border-radius: 12px; border: 1px solid var(--border);
     background: var(--card); color: var(--text); font-size: 13.5px; font-weight: 600;
-    cursor: pointer; transition: all 0.15s ease;
+    cursor: pointer; transition: all 0.15s ease; box-shadow: var(--shadow);
   }
-  .btn:hover { background: var(--card-hover); transform: translateY(-1px); }
-  .btn.primary { background: linear-gradient(135deg, #2563eb, #1d4ed8); border-color: transparent; color: #fff; }
-  .btn.primary:hover { filter: brightness(1.12); }
+  .btn:hover { background: var(--card-hover); border-color: var(--border-hover); transform: translateY(-1px); }
+  .btn.success { background: linear-gradient(180deg, #22c55e, #16a34a); border-color: transparent; color: #fff; }
+  .btn.success:hover { filter: brightness(1.06); }
+  .btn.primary { background: linear-gradient(180deg, #3b82f6, #2563eb); border-color: transparent; color: #fff; }
+  .btn.primary:hover { filter: brightness(1.06); }
   .cam-stage {
-    flex: 1; min-height: 230px; background: #07090d; border: 1px solid var(--border);
+    flex: 1; min-height: 230px; background: #0f172a; border: 1px solid var(--border);
     border-radius: 16px; display: flex; align-items: center; justify-content: center;
     overflow: hidden; position: relative;
   }
@@ -233,10 +270,10 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
   .cam-stage.live .cam-empty { display: none; }
   .cam-empty { color: var(--muted); font-size: 13.5px; text-align: center; line-height: 1.8; }
   .notif-box {
-    flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
     padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
   }
-  .notif-item { background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
+  .notif-item { background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
   .footer {
     margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
     font-size: 12px; color: var(--muted); display: flex; justify-content: space-between;
@@ -285,6 +322,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
           <span>边缘键鼠穿屏</span><div class="switch on" id="swEdge"></div>
         </div>
         <button class="btn primary" onclick="act('sync')">刷新连接设备</button>
+        <button class="btn success" onclick="act('scan_pair')">扫码连接手机</button>
         <button class="btn" onclick="act('swap')">左右设备互换</button>
       </div>
     </div>
@@ -296,7 +334,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <div class="sub">手机打开「无线摄像头」后画面自动呈现 · 支持远程前/后摄切换、旋转与变焦</div>
       </div>
       <div class="cam-stage" id="camStage">
-        <img id="camImg" src="/cam.mjpg" alt="camera" />
+        <img id="camImg" src="/cam.mjpg?t=__EF_TOKEN__" alt="camera" />
         <div class="cam-empty">等待手机摄像头画面推流<br/>在手机「音视频」页点击开启全屏相机取景</div>
       </div>
       <div class="row">
@@ -328,11 +366,15 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     <div class="page" id="p2">
       <div>
         <h2>双端消息通知互通与剪贴板同步</h2>
-        <div class="sub">实时接收手机消息通知，支持一键双向剪贴板同步</div>
+        <div class="sub">实时接收手机消息通知；剪贴板自动同步开启时，任一端复制，另一端直接粘贴</div>
       </div>
       <div class="row">
+        <div class="pill-card" onclick="act('toggle_clip_sync')">
+          <span>剪贴板自动同步</span>
+          <div class="switch" id="swClipSync"></div>
+        </div>
         <button class="btn primary" onclick="act('send_notif')">发送测试通知到手机</button>
-        <button class="btn" onclick="act('sync_clip')">同步电脑剪贴板到手机</button>
+        <button class="btn" onclick="act('sync_clip')">立即同步一次</button>
       </div>
       <div class="notif-box" id="notifBox">
         <div class="notif-item" style="color:var(--muted)">暂无手机通知 · 在手机「互联」页发送测试通知即可实时显示在此</div>
@@ -345,11 +387,47 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
         <h2>安全快捷键与连接说明</h2>
         <div class="sub">防锁死保护与硬件低延迟通道</div>
       </div>
-      <div class="notif-box" style="line-height:1.9; color:#cbd5e1; font-size:13.5px;">
+      <div class="notif-box" style="line-height:1.9; color:var(--text-2); font-size:13.5px;">
         <div>• <b>紧急切回电脑</b>：快速连按两下 <b>Esc</b> / <b>Ctrl+Alt+Esc</b> / <b>Ctrl+Shift+Esc</b></div>
         <div>• <b>断线自动解锁</b>：手机断开或超时 250ms 自动释放 Windows 键鼠，绝不锁死</div>
         <div>• <b>手机全键盘手势</b>：左下角划向中心 → 横版触控鼠；右下角划向中心 → 缺失键位/符号；长按 3 秒 → 拖拽交换键位</div>
-        <div>• <b>物理网卡直通</b>：启用 <code>IP_UNICAST_IF</code> 绕过全局 VPN；ADB 反向隧道 <code>27203</code> 穿透防火墙</div>
+        <div>• <b>物理网卡直通</b>：启用 <code>IP_UNICAST_IF</code> 绕过全局 VPN</div>
+        <div>• <b>扫码配对</b>：新手机用 EdgeFlow 扫描电脑上的二维码，电脑核对设备信息并点「确认设备」后才建立连接；也可点「刷新连接设备」改用双端 6 位验证码</div>
+        <div>• <b>端到端加密</b>：X25519 + HKDF 密钥协商，TCP/UDP 全部 AES-256-GCM 认证加密，防重放</div>
+      </div>
+      <div>
+        <h2>端到端输入延迟</h2>
+        <div class="sub">手机发出输入事件 → 电脑完成注入，经 NTP 式四时间戳时钟同步换算；滑动窗口最近 4096 个样本</div>
+      </div>
+      <div class="notif-box" id="latBox" style="line-height:1.9; color:var(--text-2); font-size:13.5px;"></div>
+      <div class="row">
+        <button class="btn primary" onclick="act('export_latency')">导出 CSV</button>
+        <button class="btn" onclick="act('reset_latency')">清空重测</button>
+      </div>
+      <div>
+        <h2>设备信任管理</h2>
+        <div class="sub" id="fpLine">本机密钥指纹：-</div>
+      </div>
+      <div class="pill-card" onclick="act('toggle_always_verify')">
+        <span>每次连接都要求双端输入验证码（更安全，但重连时需要再次输入）</span>
+        <div class="switch" id="swAlwaysVerify"></div>
+      </div>
+      <div class="pill-card" onclick="act('toggle_acoustic_pairing')">
+        <span>声波配对：配对时扬声器播放近超声验证码，手机自动填入（仍需双方点击确认）</span>
+        <div class="switch" id="swAcoustic"></div>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="if (confirm('移除左侧设备的信任？下次连接需要重新双端验证。')) act('forget_left')">移除左侧设备信任</button>
+        <button class="btn" onclick="if (confirm('移除右侧设备的信任？下次连接需要重新双端验证。')) act('forget_right')">移除右侧设备信任</button>
+      </div>
+    </div>
+
+    <div id="qrModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;align-items:center;justify-content:center">
+      <div style="background:var(--card);border:1px solid var(--border);box-shadow:0 20px 50px rgba(15,23,42,.25);border-radius:16px;padding:22px 26px;width:340px;text-align:center">
+        <div id="qrTitle" style="font-weight:600;font-size:16px;margin-bottom:14px"></div>
+        <div id="qrSvg" style="width:240px;height:240px;margin:0 auto;background:#fff;border:1px solid var(--border);border-radius:10px;padding:6px"></div>
+        <div id="qrHint" style="color:var(--muted);font-size:12.5px;line-height:1.6;margin:14px 0"></div>
+        <button class="btn" onclick="act('scan_cancel')">关闭</button>
       </div>
     </div>
 
@@ -360,6 +438,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
   </div>
 
 <script>
+const EF_TOKEN = '__EF_TOKEN__';
 let currentTab = 0;
 let wasCamLive = false;
 function showTab(i, el) {
@@ -368,20 +447,34 @@ function showTab(i, el) {
   document.querySelectorAll('.nav-item').forEach((n, idx) => n.classList.toggle('active', idx === i));
 }
 async function act(cmd) {
-  await fetch('/api/action/' + cmd);
+  await fetch('/api/action/' + cmd, { method: 'POST', headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
   poll();
+}
+function meta(rtt, l) {
+  return l.n >= 20
+    ? `在线 · RTT ${rtt.toFixed(1)}ms · 输入 P50 ${l.p50.toFixed(1)} / P99 ${l.p99.toFixed(1)}ms`
+    : `在线 · RTT ${rtt.toFixed(1)}ms`;
 }
 async function poll() {
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state', { headers: { 'X-EdgeFlow-Token': EF_TOKEN } });
     const s = await r.json();
     document.getElementById('nameL').textContent = s.left_ok ? s.left_name : '左侧设备 (OPPO)';
-    document.getElementById('metaL').textContent = s.left_ok ? `在线 · ${s.left_rtt.toFixed(1)}ms` : '等待连接';
+    document.getElementById('metaL').textContent = s.left_ok ? meta(s.left_rtt, s.lat[0]) : '等待连接';
     document.getElementById('metaL').className = 'dev-meta' + (s.left_ok ? ' ok' : '');
     document.getElementById('dotL').className = 'status-dot' + (s.left_ok ? ' online' : '');
 
     document.getElementById('nameR').textContent = s.right_ok ? s.right_name : '右侧设备 (小米)';
-    document.getElementById('metaR').textContent = s.right_ok ? `在线 · ${s.right_rtt.toFixed(1)}ms` : '等待连接';
+    document.getElementById('metaR').textContent = s.right_ok ? meta(s.right_rtt, s.lat[1]) : '等待连接';
+    document.getElementById('latBox').replaceChildren(...['左侧', '右侧'].map((name, i) => {
+      const l = s.lat[i];
+      const d = document.createElement('div');
+      d.textContent = l.n === 0
+        ? `${name}：暂无样本（在手机触控板上滑动即可采样）`
+        : `${name}：样本 ${l.n} · P50 ${l.p50.toFixed(2)} ms · P90 ${l.p90.toFixed(2)} ms · P99 ${l.p99.toFixed(2)} ms · 最大 ${l.max.toFixed(2)} ms` +
+          (l.err === null ? '' : ` · 时钟同步误差 ≤ ±${l.err.toFixed(2)} ms`);
+      return d;
+    }));
     document.getElementById('metaR').className = 'dev-meta' + (s.right_ok ? ' ok' : '');
     document.getElementById('dotR').className = 'status-dot' + (s.right_ok ? ' online' : '');
 
@@ -400,6 +493,23 @@ async function poll() {
     document.getElementById('swPh2Pc').classList.toggle('on', s.ph2pc);
     document.getElementById('swPc2Ph').classList.toggle('on', s.pc2ph);
     document.getElementById('toast').textContent = s.toast;
+    const qm = document.getElementById('qrModal');
+    if (s.qr) {
+      if (qm.dataset.svg !== s.qr.svg) {
+        document.getElementById('qrSvg').innerHTML = s.qr.svg;
+        qm.dataset.svg = s.qr.svg;
+      }
+      document.getElementById('qrTitle').textContent = s.qr.title;
+      document.getElementById('qrHint').textContent = s.qr.hint;
+      qm.style.display = 'flex';
+    } else {
+      qm.style.display = 'none';
+      qm.dataset.svg = '';
+    }
+    document.getElementById('swAlwaysVerify').classList.toggle('on', !!s.always_verify);
+    document.getElementById('swClipSync').classList.toggle('on', !!s.clip_sync);
+    document.getElementById('swAcoustic').classList.toggle('on', !!s.acoustic_pairing);
+    document.getElementById('fpLine').textContent = '本机密钥指纹：' + (s.fingerprint || '-');
 
     const stage = document.getElementById('camStage');
     const img = document.getElementById('camImg');
@@ -411,7 +521,13 @@ async function poll() {
     wasCamLive = s.cam_live;
 
     if (s.notifs && s.notifs.length > 0) {
-      document.getElementById('notifBox').innerHTML = s.notifs.map(n => `<div class="notif-item">${n}</div>`).join('');
+      const box = document.getElementById('notifBox');
+      box.replaceChildren(...s.notifs.map(n => {
+        const d = document.createElement('div');
+        d.className = 'notif-item';
+        d.textContent = n; // phone-supplied text: never parse as HTML
+        return d;
+      }));
     }
   } catch (e) {}
 }

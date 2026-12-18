@@ -1,5 +1,8 @@
+pub mod acoustic;
 pub mod adpcm;
-pub mod crypto;
+pub mod scan_pair;
+pub mod secure;
+pub mod trust;
 pub mod edgelink;
 
 use std::io::{Read, Result, Write};
@@ -57,11 +60,8 @@ impl UdpHeader {
     }
 }
 
-/// TCP Control & File-Drop Plane: [Length: 4B][MsgType: 1B][Payload]
-pub const TCP_AUTH_HELLO: u8 = 0x01;
-pub const TCP_AUTH_SAS_CONFIRM: u8 = 0x02;
-pub const TCP_AUTH_CHALLENGE: u8 = 0x03;
-pub const TCP_AUTH_OK: u8 = 0x04;
+/// TCP message types carried inside the EdgeLink/3 encrypted session
+/// (handshake types 0x01-0x06 live in [`secure`]).
 pub const TCP_TOPOLOGY_SYNC: u8 = 0x10;
 pub const TCP_CAM_CTRL: u8 = 0x20;
 pub const TCP_PLI_REQ: u8 = 0x21;
@@ -78,6 +78,8 @@ pub const TCP_VIDEO_NALU: u8 = 0x53;
 pub const TCP_VIDEO_JPEG: u8 = 0x54;
 pub const TCP_CAM_ROTATE: u8 = 0x55;
 pub const TCP_KEY_IME_STATE: u8 = 0x56;
+/// Phone -> PC reverse HID with the phone's send timestamp: `[pts_us: u64 BE][HID payload]`.
+pub const TCP_HID_REVERSE_TS: u8 = 0x57;
 pub const TCP_L1_HID_INPUT: u8 = 0x60;
 pub const TCP_TIER_UPDATE: u8 = 0x61;
 pub const TCP_ADB_PORT_REPORT: u8 = 0x62;

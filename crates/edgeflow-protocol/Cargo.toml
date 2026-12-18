@@ -1,5 +1,16 @@
 [package]
 name = "edgeflow-protocol"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "EdgeFlow 2.0 16B UDP header, dynamic XOR/RS FEC, and TCP control/file-drop framing"
+description = "EdgeFlow wire protocol: 16B UDP header, XOR FEC, TCP framing and the EdgeLink/3 authenticated secure channel"
+
+[dependencies]
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+getrandom = "0.2"
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

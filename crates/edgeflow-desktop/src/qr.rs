@@ -340,3 +340,29 @@ mod tests {
         assert!(!qr.get(1, 1));
     }
 }
+
+#[cfg(test)]
+mod scan_fixture {
+    /// Writes a realistic scan-to-pair QR code as rows of 0/1 for the Android test that decodes
+    /// it with zxing (`ScanQrDecodeTest`): `EDGEFLOW_WRITE_QR_FIXTURE=<path> cargo test`.
+    #[test]
+    fn scan_pair_qr_fixture() {
+        let ticket = edgeflow_protocol::scan_pair::ScanTicket {
+            key_hash: core::array::from_fn(|i| i as u8 * 17),
+            token: core::array::from_fn(|i| 255 - i as u8),
+            ssid: Some("DESKTOP-SU5G6QF 4821".into()),
+            passphrase: Some("7r#Kq9;x".into()),
+        };
+        let text = ticket.encode();
+        assert!(text.len() <= 106, "{} bytes", text.len());
+        let m = super::encode_qr(&text).expect("fits");
+        let mut out = format!("{text}\n");
+        for y in 0..m.size {
+            out.extend((0..m.size).map(|x| if m.get(x, y) { '1' } else { '0' }));
+            out.push('\n');
+        }
+        if let Ok(path) = std::env::var("EDGEFLOW_WRITE_QR_FIXTURE") {
+            std::fs::write(path, out).unwrap();
+        }
+    }
+}

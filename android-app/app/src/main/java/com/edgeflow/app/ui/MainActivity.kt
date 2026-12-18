@@ -29,10 +29,10 @@ import androidx.appcompat.app.AppCompatActivity
 import com.edgeflow.app.audio_streamer.AudioCaptureStreamer
 import com.edgeflow.app.audio_streamer.AudioPlaybackService
 import com.edgeflow.app.camera_streamer.Camera2Streamer
-import com.edgeflow.app.drop.FileDropServer
 import com.edgeflow.app.touchpad_airmouse.AirMouseEngine
 import com.edgeflow.app.transport.EdgeFlowClient
 import com.edgeflow.app.transport.EdgeFlowConnectionService
+import com.edgeflow.app.transport.EdgeLinkCrypto
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
@@ -41,10 +41,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var airMouse: AirMouseEngine
     private lateinit var camStreamer: Camera2Streamer
     private lateinit var audioStreamer: AudioCaptureStreamer
-    private lateinit var dropServer: FileDropServer
     private lateinit var vibrator: Vibrator
 
-    private var hostIp = "192.168.137.1"
     private var airMouseOn = false
     private var touchpadDpi = 1.55f
     private var inFullscreenKeyboard = false
@@ -52,6 +50,14 @@ class MainActivity : AppCompatActivity() {
     private var inLandscapeTouchpad = false
     private var lastBackPressMs = 0L
     private lateinit var statusLine: TextView
+    private val linkUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private var refreshLink: () -> Unit = {}
+    private val linkTicker = object : Runnable {
+        override fun run() {
+            refreshLink()
+            linkUi.postDelayed(this, 1000)
+        }
+    }
     private lateinit var kbdHintBanner: TextView
     private var openCameraViewfinder: (() -> Unit)? = null
     private var closeCameraViewfinder: (() -> Unit)? = null
@@ -75,7 +81,7 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = Color.parseColor("#0B0D12")
         touchpadDpi = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).getFloat("dpi", 1.55f)
 
-        client = EdgeFlowClient(hostIp)
+        client = EdgeFlowClient()
         airMouse = AirMouseEngine(this) { dx, dy -> client.sendHidMove(dx, dy) }
         camStreamer = Camera2Streamer(this, client)
         audioStreamer = AudioCaptureStreamer(client)
@@ -99,7 +105,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(11), dp(16), dp(11))
         }
         val dot = View(this).apply {
-            background = pillBg("#22C55E", 10)
+            background = pillBg("#64748B", 10)
             layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(10) }
         }
         val brand = TextView(this).apply {
@@ -107,35 +113,96 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F5F8FF"))
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val ipChip = TextView(this).apply {
-            text = "$hostIp  ✎"
+            text = "🔒 ${EdgeFlowConnectionService.localFingerprint(this@MainActivity)}"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12f
             background = pillBg("#1E2433", 12)
             setPadding(dp(10), dp(5), dp(10), dp(5))
-            setOnClickListener { showIpDialog(this) }
+            setOnClickListener { showTrustedPcsDialog() }
         }
         topBar.addView(dot); topBar.addView(brand); topBar.addView(ipChip)
         root.addView(topBar)
 
-        client.onHostDiscovered = { ip, pcName ->
-            runOnUiThread {
-                hostIp = ip
-                ipChip.text = "$ip  ✎"
-                statusLine.text = "已自动发现电脑：$pcName ($ip)"
+        // Connection status card: always shows whether a PC is connected (statusLine below is for
+        // short-lived messages and gets overwritten by actions).
+        val linkCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        val linkDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(14) }
+        }
+        val linkTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val linkTitle = TextView(this).apply { textSize = 16f; typeface = Typeface.DEFAULT_BOLD; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        val linkSub = TextView(this).apply { textSize = 12f; setPadding(0, dp(3), 0, 0) }
+        linkTexts.addView(linkTitle); linkTexts.addView(linkSub)
+        val linkAction = TextView(this).apply {
+            text = "扫码连接"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#2563EB", 14)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) }
+            setOnClickListener { startActivity(android.content.Intent(this@MainActivity, ScanPairActivity::class.java)) }
+        }
+        linkCard.addView(linkDot); linkCard.addView(linkTexts); linkCard.addView(linkAction)
+        var lastConnected: Boolean? = null
+        refreshLink = {
+            val st = EdgeFlowConnectionService.linkStatus()
+            val tierText = when (st.tier) { "L2" -> "原生光标 L2"; "L1" -> "兼容光标 L1"; else -> "基础模式 L0" }
+            if (st.connected) {
+                val secs = ((System.currentTimeMillis() - st.sinceMs) / 1000).coerceAtLeast(0)
+                val dur = when {
+                    secs < 60 -> "刚刚连接"
+                    secs < 3600 -> "已连接 ${secs / 60} 分钟"
+                    else -> "已连接 ${secs / 3600} 小时 ${secs % 3600 / 60} 分"
+                }
+                linkTitle.text = "已连接 · ${st.pcName}"
+                linkSub.text = "端到端加密 · $tierText · $dur"
+            } else {
+                linkTitle.text = "未连接电脑"
+                linkSub.text = "电脑打开 EdgeFlow 后会自动连接；新电脑请点「扫码连接」"
+            }
+            if (lastConnected != st.connected) {
+                lastConnected = st.connected
+                if (st.connected) {
+                    linkCard.background = pillBg("#0E2A1B", 18, "#1F7A45")
+                    linkDot.background = pillBg("#22C55E", 7, "#86EFAC", 2)
+                    linkTitle.setTextColor(Color.parseColor("#4ADE80"))
+                    linkSub.setTextColor(Color.parseColor("#9FC9B0"))
+                    dot.background = pillBg("#22C55E", 10)
+                    linkAction.visibility = View.GONE
+                } else {
+                    linkCard.background = pillBg("#2A200C", 18, "#8A5A12")
+                    linkDot.background = pillBg("#F59E0B", 7, "#FCD34D", 2)
+                    linkTitle.setTextColor(Color.parseColor("#FBBF24"))
+                    linkSub.setTextColor(Color.parseColor("#CDB78E"))
+                    dot.background = pillBg("#F59E0B", 10)
+                    linkAction.visibility = View.VISIBLE
+                }
             }
         }
-        EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, tier ->
+        root.addView(linkCard)
+        refreshLink()
+
+        EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, _ ->
             runOnUiThread {
-                if (connected) {
-                    dot.background = pillBg("#22C55E", 10)
-                    statusLine.text = "EdgeLink v2 已加密直连：$pcName · 光标等级 $tier"
-                } else {
-                    dot.background = pillBg("#F59E0B", 10)
-                    statusLine.text = "等待电脑自动发现与免 ADB 直连 ($tier)"
-                }
+                refreshLink()
+                statusLine.text = if (connected) "已连接到 $pcName" else "与电脑的连接已断开，等待自动重连…"
             }
         }
 
@@ -499,28 +566,22 @@ class MainActivity : AppCompatActivity() {
         })
 
         setContentView(root)
-        client.setHost(hostIp)
+        EdgeFlowConnectionService.onCamCtrlReceived = { json -> runOnUiThread { handleCamCtrl(json) } }
+        EdgeFlowConnectionService.onDropStatus = { msg -> runOnUiThread { statusLine.text = msg } }
+    }
 
-        dropServer = FileDropServer(
-            context = this,
-            port = 27201,
-            onCamCtrl = { json ->
-                if (json.contains("center_stage")) camStreamer.centerStageEnabled = json.contains("true")
-                else if (json.contains("front_back")) camStreamer.switchFrontBack()
-                else if (json.contains("switch_lens")) camStreamer.switchLens()
-                else if (json.contains("rotate")) camStreamer.rotate90()
-                else if (json.contains("zoom_in")) camStreamer.setZoom(camStreamer.getZoomRatio() + 0.5f)
-                else if (json.contains("zoom_out")) camStreamer.setZoom(camStreamer.getZoomRatio() - 0.5f)
-                else if (json.contains("\"zoom\"")) {
-                    Regex("\"ratio\"\\s*:\\s*([0-9.]+)").find(json)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let {
-                        camStreamer.setZoom(it)
-                    }
-                }
-                else if (json.contains("torch")) camStreamer.toggleTorch()
-            },
-            onStatus = { msg -> runOnUiThread { statusLine.text = msg } }
-        )
-        dropServer.start()
+    private fun handleCamCtrl(json: String) {
+        val cmd = try { org.json.JSONObject(json) } catch (_: Throwable) { return }
+        when (cmd.optString("cmd")) {
+            "center_stage" -> camStreamer.centerStageEnabled = cmd.optBoolean("enabled", false)
+            "front_back" -> camStreamer.switchFrontBack()
+            "switch_lens" -> camStreamer.switchLens()
+            "rotate" -> camStreamer.rotate90()
+            "zoom_in" -> camStreamer.setZoom(camStreamer.getZoomRatio() + 0.5f)
+            "zoom_out" -> camStreamer.setZoom(camStreamer.getZoomRatio() - 0.5f)
+            "zoom" -> cmd.optDouble("ratio", Double.NaN).takeIf { !it.isNaN() }?.let { camStreamer.setZoom(it.toFloat()) }
+            "torch" -> camStreamer.toggleTorch()
+        }
     }
 
     private fun buildHidTab(): FrameLayout = FrameLayout(this).apply {
@@ -687,7 +748,7 @@ class MainActivity : AppCompatActivity() {
                 statusLine.text = "手机接收电脑声音已暂停"
             } else {
                 AudioPlaybackService.start(this@MainActivity); pill.text = "接收中"; pill.background = pillBg("#2563EB", 14)
-                statusLine.text = "后台音频保活服务已开启 (UDP :27202)"
+                statusLine.text = "后台音频保活服务已开启"
             }
         }.also { card ->
             val pill = card.getChildAt(1) as? TextView
@@ -709,7 +770,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(inner)
         addView(scroll)
 
-        fun syncCard(title: String, sub: String, btnText: String, onClick: () -> Unit): LinearLayout {
+        fun syncCard(title: String, sub: String, btnText: String? = null, onClick: (TextView) -> Unit = {}): LinearLayout {
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = pillBg("#151922", 18, "#22293A"); setPadding(dp(16), dp(18), dp(16), dp(18))
@@ -721,12 +782,14 @@ class MainActivity : AppCompatActivity() {
             }
             left.addView(TextView(this@MainActivity).apply { text = title; setTextColor(Color.WHITE); textSize = 15f; typeface = Typeface.DEFAULT_BOLD })
             left.addView(TextView(this@MainActivity).apply { text = sub; setTextColor(Color.parseColor("#8A98B3")); textSize = 12f; setPadding(0, dp(4), 0, 0) })
+            card.addView(left)
+            if (btnText == null) return card
             val btn = TextView(this@MainActivity).apply {
                 text = btnText; gravity = Gravity.CENTER; textSize = 13f; typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE); background = pillBg("#2563EB", 14); setPadding(dp(14), dp(8), dp(14), dp(8))
-                setOnClickListener { onClick(); hapticClick() }
+                setOnClickListener { onClick(this); hapticClick() }
             }
-            card.addView(left); card.addView(btn)
+            card.addView(btn)
             return card
         }
 
@@ -735,54 +798,106 @@ class MainActivity : AppCompatActivity() {
             statusLine.text = "已向电脑推送实时通知"
         })
 
-        inner.addView(syncCard("双端剪贴板同步", "一键将手机当前剪贴板内容同步至电脑", "同步到电脑") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val txt = cm.primaryClip?.getItemAt(0)?.text?.toString()
-            if (!txt.isNullOrEmpty()) {
-                client.sendClipboardToPc(txt)
-                statusLine.text = "已同步剪贴板至电脑: ${txt.take(24)}"
-            } else {
-                statusLine.text = "手机剪贴板为空"
-            }
+        val clipPrefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
+        fun clipLabel() = if (EdgeFlowConnectionService.clipboardSyncEnabled(this@MainActivity)) "自动同步 开" else "自动同步 关"
+        inner.addView(syncCard(
+            "双端剪贴板同步",
+            "任一端复制，另一端直接粘贴。手机复制的内容在回到 EdgeFlow 或使用 EdgeFlow 键盘时发给电脑（系统限制）",
+            clipLabel(),
+        ) { btn ->
+            val on = !EdgeFlowConnectionService.clipboardSyncEnabled(this@MainActivity)
+            clipPrefs.edit().putBoolean(EdgeFlowConnectionService.PREF_CLIPBOARD_SYNC, on).apply()
+            btn.text = clipLabel()
+            btn.background = pillBg(if (on) "#2563EB" else "#334155", 14)
+            statusLine.text = if (on) "已开启剪贴板自动同步" else "已关闭剪贴板自动同步"
         })
 
-        inner.addView(syncCard("跨屏拖拽原片直投", "电脑拖入屏幕边缘自动写入相册第 1 格 (IS_PENDING 1→0)", "监听中") {
-            statusLine.text = "FileDropServer 正在监听 :27201，随时接收电脑拖拽原片"
-        })
+        inner.addView(syncCard("跨屏拖拽原片直投", "连接后，在电脑上把文件拖到屏幕边缘，原图会自动存入手机相册"))
 
-        inner.addView(syncCard("L1 免开发者选项光标", "开启 EdgeFlow 无障碍服务即可显示悬浮鼠标", "去开启") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Throwable) {}
-        })
-
-        inner.addView(syncCard("L1 无线键盘输入法", "启用 EdgeFlow 输入法，免 ADB 接收电脑打字", "去启用") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
-            } catch (_: Throwable) {}
-        })
-
-        inner.addView(syncCard("L2 无线调试扫码激活", "前往开发者选项 → 无线调试，扫描电脑端二维码", "去扫码") {
-            try {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-            } catch (_: Throwable) {
-                try { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) } catch (_: Throwable) {}
-            }
+        inner.addView(syncCard("增强控制（可选）", "不影响连接。开启后电脑能更顺手地控制这台手机", "设置") {
+            showEnhancedControlDialog()
         })
     }
 
-    private fun showIpDialog(chip: TextView) {
-        val input = EditText(this).apply { setText(hostIp) }
+    /** Optional control upgrades (L1 cursor, keyboard IME, L2 wireless debugging), in one place. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android lets an app read the clipboard only while it has focus: this is when text copied
+        // in another app reaches the PC.
+        if (hasFocus) {
+            EdgeFlowConnectionService.pushPhoneClipboard(this)?.let { statusLine.text = "已自动同步剪贴板到电脑：${it.take(24)}" }
+        }
+    }
+
+    private fun showEnhancedControlDialog() {
+        val prefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
+        val imeOn = try {
+            val enabled = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+            enabled.contains(packageName)
+        } catch (_: Throwable) { false }
+        val tier = EdgeFlowConnectionService.currentHidTier()
+        val autoAdb = prefs.getBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, false)
+        fun mark(on: Boolean) = if (on) "✅ 已开启" else "未开启"
+        fun item(title: String, sub: String): CharSequence {
+            val sb = android.text.SpannableStringBuilder(title).append("\n").append(sub)
+            sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, title.length, 0)
+            val from = title.length + 1
+            sb.setSpan(android.text.style.RelativeSizeSpan(0.8f), from, sb.length, 0)
+            sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor("#9AA6BD")), from, sb.length, 0)
+            return sb
+        }
+        val items = arrayOf(
+            item("悬浮光标（L1）· ${mark(EdgeFlowConnectionService.isAccessibilityActive)}", "开启 EdgeFlow 无障碍服务后显示鼠标指针"),
+            item("电脑键盘打字 · ${mark(imeOn)}", "启用 EdgeFlow 输入法，接收电脑键盘输入"),
+            item("原生光标（L2）· ${mark(tier == "L2")}", "电脑点「无线扫码激活 L2」，再在 开发者选项 → 无线调试 → 使用二维码配对设备 中扫码"),
+            item("自动保持无线调试 · ${if (autoAdb) "开" else "关"}", "无线调试被系统关掉时自动重开；会扩大攻击面，默认关闭"),
+        )
         AlertDialog.Builder(this)
-            .setTitle("连接电脑 IP")
-            .setView(input)
-            .setPositiveButton("连接") { _, _ ->
-                hostIp = input.text.toString().trim()
-                chip.text = "$hostIp  ✎"
-                client.setHost(hostIp)
-                hapticClick()
+            .setTitle("增强控制（可选）")
+            .setItems(items) { _, which ->
+                fun open(action: String) = try { startActivity(android.content.Intent(action)) } catch (_: Throwable) {
+                    try { startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS)) } catch (_: Throwable) {}
+                }
+                when (which) {
+                    0 -> open(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    1 -> open(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)
+                    2 -> open(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                    3 -> {
+                        prefs.edit().putBoolean(EdgeFlowConnectionService.PREF_AUTO_ADB_WIFI, !autoAdb).apply()
+                        statusLine.text = if (!autoAdb) "已开启自动保持无线调试" else "已关闭自动保持无线调试"
+                    }
+                }
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showTrustedPcsDialog() {
+        val pcs = EdgeLinkCrypto.trustedPcs(this)
+        val fp = EdgeFlowConnectionService.localFingerprint(this)
+        if (pcs.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("设备信任")
+                .setMessage("本机密钥指纹：$fp\n\n还没有受信任的电脑。点主页的「扫码连接」，扫描电脑 EdgeFlow「扫码连接手机」显示的二维码，再在电脑上点「确认设备」即可。")
+                .setPositiveButton("好", null)
+                .show()
+            return
+        }
+        val labels = pcs.map { "${it.name}  (${EdgeLinkCrypto.fingerprint(EdgeLinkCrypto.hexToKey32(it.staticPubHex) ?: ByteArray(32))})" }
+        AlertDialog.Builder(this)
+            .setTitle("受信任的电脑 · 点击移除")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val pc = pcs[which]
+                AlertDialog.Builder(this)
+                    .setMessage("移除对 ${pc.name} 的信任？下次连接需重新扫码配对。")
+                    .setPositiveButton("移除") { _, _ ->
+                        EdgeLinkCrypto.forgetTrusted(this, pc.deviceId)
+                        statusLine.text = "已移除 ${pc.name} 的信任"
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("关闭", null)
             .show()
     }
 
@@ -816,8 +931,20 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 100)
     }
 
+    override fun onResume() {
+        super.onResume()
+        linkUi.removeCallbacks(linkTicker)
+        linkUi.post(linkTicker)
+    }
+
+    override fun onPause() {
+        linkUi.removeCallbacks(linkTicker)
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        dropServer.stop()
+        EdgeFlowConnectionService.onCamCtrlReceived = null
+        EdgeFlowConnectionService.onDropStatus = null
         airMouse.stop()
         camStreamer.stop()
         audioStreamer.stop()
