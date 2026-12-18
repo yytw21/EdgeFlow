@@ -487,15 +487,78 @@ unsafe fn draw_switch_scaled(hdc: *mut c_void, x: i32, y: i32, scale: f32, on: b
     let sw = (40.0 * scale).round() as i32;
     let sh = (22.0 * scale).round() as i32;
     let r = sh / 2;
-    let (top_c, bot_c, border_c) = if on {
-        (rgb(56, 139, 253), rgb(37, 99, 235), rgb(96, 165, 250))
-    } else {
-        (rgb(44, 53, 72), rgb(35, 42, 58), rgb(64, 76, 102))
-    };
-    draw_grad_card(hdc, RECT { left: x, top: y, right: x + sw, bottom: y + sh }, r, top_c, bot_c, border_c, 180, 1.0);
+    let (fill, border) = if on { (theme::ACCENT, theme::ACCENT) } else { (rgb(226, 232, 240), rgb(203, 213, 225)) };
+    draw_grad_card(hdc, RECT { left: x, top: y, right: x + sw, bottom: y + sh }, r, fill, fill, border, 255, 1.0);
     let knob_r = ((sh - 6) / 2).max(4);
     let kx = if on { x + sw - r } else { x + r };
+    ui_gdiplus::draw_aa_dot_alpha(hdc, kx, y + r + 1, knob_r + 1, theme::SHADOW, 40);
     draw_dot(hdc, kx, y + r, knob_r, rgb(255, 255, 255));
+}
+
+/// Light theme palette.
+mod theme {
+    use super::rgb;
+    pub const BG: u32 = rgb(244, 246, 250);
+    pub const SIDEBAR: u32 = rgb(255, 255, 255);
+    pub const DIVIDER: u32 = rgb(229, 233, 240);
+    pub const NAV_HOVER: u32 = rgb(243, 245, 249);
+    pub const CARD: u32 = rgb(255, 255, 255);
+    pub const CARD_HOVER: u32 = rgb(248, 250, 253);
+    pub const BORDER: u32 = rgb(226, 231, 238);
+    pub const BORDER_HOVER: u32 = rgb(191, 203, 220);
+    pub const TEXT: u32 = rgb(15, 23, 42);
+    pub const TEXT_2: u32 = rgb(71, 85, 105);
+    pub const TEXT_3: u32 = rgb(100, 116, 139);
+    pub const MUTED: u32 = rgb(148, 163, 184);
+    pub const ACCENT: u32 = rgb(37, 99, 235);
+    pub const ACCENT_TOP: u32 = rgb(59, 130, 246);
+    pub const ACCENT_HOVER: u32 = rgb(29, 78, 216);
+    pub const ACCENT_SOFT: u32 = rgb(239, 246, 255);
+    pub const ACCENT_SOFT_BORDER: u32 = rgb(191, 219, 254);
+    pub const ACCENT_TEXT: u32 = rgb(29, 78, 216);
+    pub const BANNER_TEXT: u32 = rgb(30, 58, 138);
+    pub const SCREEN_TOP: u32 = rgb(219, 234, 254);
+    pub const SCREEN_BOT: u32 = rgb(191, 219, 254);
+    pub const GREEN: u32 = rgb(22, 163, 74);
+    pub const GREEN_TOP: u32 = rgb(34, 197, 94);
+    pub const GREEN_HOVER: u32 = rgb(21, 128, 61);
+    pub const GREEN_TEXT: u32 = rgb(21, 128, 61);
+    pub const SHADOW: u32 = rgb(15, 23, 42);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Primary,
+    Success,
+    Secondary,
+}
+
+/// Soft drop shadow under a rounded rectangle (already scaled).
+unsafe fn draw_shadow(hdc: *mut c_void, r: RECT, radius: i32) {
+    for (i, a) in [(1, 14u8), (3, 8), (5, 4)] {
+        ui_gdiplus::draw_aa_grad_round_box(
+            hdc, r.left - i / 2, r.top + i, r.right + i / 2, r.bottom + i + 1, radius + i,
+            theme::SHADOW, theme::SHADOW, a, 0, 0, 0.0,
+        );
+    }
+}
+
+unsafe fn draw_button(hdc: *mut c_void, r: RECT, radius: i32, kind: Btn, hov: bool, label: &str, font: *mut c_void) {
+    let white = rgb(255, 255, 255);
+    let (top, bot, border, txt) = match kind {
+        Btn::Primary if hov => (theme::ACCENT, theme::ACCENT_HOVER, theme::ACCENT_HOVER, white),
+        Btn::Primary => (theme::ACCENT_TOP, theme::ACCENT, theme::ACCENT, white),
+        Btn::Success if hov => (theme::GREEN, theme::GREEN_HOVER, theme::GREEN_HOVER, white),
+        Btn::Success => (theme::GREEN_TOP, theme::GREEN, theme::GREEN, white),
+        Btn::Secondary if hov => (theme::CARD_HOVER, theme::CARD_HOVER, theme::BORDER_HOVER, theme::TEXT),
+        Btn::Secondary => (theme::CARD, theme::CARD, theme::BORDER, theme::TEXT),
+    };
+    draw_shadow(hdc, r, radius);
+    draw_grad_card(hdc, r, radius, top, bot, border, 255, 1.0);
+    SelectObject(hdc, font);
+    SetTextColor(hdc, txt);
+    let mut rr = r;
+    DrawTextW(hdc, to_wide(label).as_ptr(), -1, &mut rr, DT_CENTER_VCENTER);
 }
 
 const DT_CENTER_VCENTER: u32 = 0x0001 | 0x0004 | 0x0020; // DT_CENTER | DT_VCENTER | DT_SINGLELINE
@@ -528,353 +591,222 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
     let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
     let old_bmp = SelectObject(mem_dc, mem_bmp);
 
-    // Deep obsidian gradient background + glass sidebar at full native resolution (w x h)
-    ui_gdiplus::draw_aa_grad_rect(mem_dc, 0, 0, w, h, rgb(10, 13, 21), rgb(15, 20, 32), 255);
-    ui_gdiplus::draw_aa_grad_rect(mem_dc, 0, 0, s_x(SIDEBAR_W, w), h, rgb(14, 18, 28), rgb(11, 14, 22), 255);
-    ui_gdiplus::draw_aa_line(mem_dc, s_x(SIDEBAR_W, w), 0, s_x(SIDEBAR_W, w), h, rgb(42, 54, 78), 110, 1.0);
+    // Light theme: soft grey canvas, white sidebar and cards.
+    ui_gdiplus::draw_aa_grad_rect(mem_dc, 0, 0, w, h, theme::BG, theme::BG, 255);
+    ui_gdiplus::draw_aa_grad_rect(mem_dc, 0, 0, s_x(SIDEBAR_W, w), h, theme::SIDEBAR, theme::SIDEBAR, 255);
+    ui_gdiplus::draw_aa_line(mem_dc, s_x(SIDEBAR_W, w), 0, s_x(SIDEBAR_W, w), h, theme::DIVIDER, 255, 1.0);
 
     let f_scale = (h as f32 / WIN_H as f32).clamp(0.85, 2.2);
     let fh = |px: i32| -((px as f32 * f_scale).round() as i32);
-    let f_brand = CreateFontW(fh(20), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
-    let f_h2 = CreateFontW(fh(17), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
-    let f_btn = CreateFontW(fh(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
-    let f_sub = CreateFontW(fh(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+    let face = to_wide("Microsoft YaHei UI");
+    let f_brand = CreateFontW(fh(19), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let f_h2 = CreateFontW(fh(18), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let f_btn = CreateFontW(fh(13), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let f_sub = CreateFontW(fh(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
     SetBkMode(mem_dc, 1);
 
     let S = |r: RECT| sr(r, w, h);
     let SX = |x: i32| s_x(x, w);
     let SY = |y: i32| s_y(y, h);
     let R = |rad: i32| ((rad as f32) * f_scale).round().max(4.0) as i32;
+    let hov = |rc: RECT| rc.contains(hx, hy);
+    let text = |rc: RECT, font: *mut c_void, color: u32, s: &str, flags: u32| {
+        SelectObject(mem_dc, font);
+        SetTextColor(mem_dc, color);
+        let mut r = S(rc);
+        DrawTextW(mem_dc, to_wide(s).as_ptr(), -1, &mut r, flags);
+    };
+    let button = |rc: RECT, kind: Btn, label: &str| draw_button(mem_dc, S(rc), R(10), kind, hov(rc), label, f_btn);
+    let panel = |rc: RECT, rad: i32, border: u32| {
+        let r = S(rc);
+        draw_shadow(mem_dc, r, R(rad));
+        draw_grad_card(mem_dc, r, R(rad), theme::CARD, theme::CARD, border, 255, 1.0);
+    };
+    // A white row with a label on the left and a switch on the right.
+    let toggle_row = |rc: RECT, label: &str, on: bool, knob_dy: i32| {
+        panel(rc, 12, if on { theme::ACCENT_SOFT_BORDER } else if hov(rc) { theme::BORDER_HOVER } else { theme::BORDER });
+        text(RECT { left: rc.left + 16, top: rc.top, right: rc.right - 56, bottom: rc.bottom }, f_btn, theme::TEXT, label, DT_LEFT_VCENTER);
+        draw_switch_scaled(mem_dc, SX(rc.right - 56), SY(rc.top + knob_dy), f_scale, on);
+    };
+    let header = |title: &str, sub: &str| {
+        text(RECT { left: 204, top: 22, right: 820, bottom: 52 }, f_h2, theme::TEXT, title, DT_LEFT_VCENTER);
+        if !sub.is_empty() {
+            text(RECT { left: 204, top: 54, right: 820, bottom: 76 }, f_sub, theme::TEXT_3, sub, DT_LEFT_VCENTER);
+        }
+    };
 
-    // Sidebar Brand with glowing accent dot
-    draw_glow_dot(mem_dc, SX(30), SY(40), (5.5 * f_scale) as i32, rgb(56, 189, 248));
-    SelectObject(mem_dc, f_brand);
-    SetTextColor(mem_dc, rgb(248, 250, 255));
-    let mut rb = S(RECT { left: 46, top: 24, right: 168, bottom: 56 });
-    DrawTextW(mem_dc, to_wide("EdgeFlow").as_ptr(), -1, &mut rb, DT_LEFT_VCENTER);
+    // Sidebar brand: blue rounded mark + wordmark.
+    draw_grad_card(mem_dc, S(RECT { left: 20, top: 28, right: 44, bottom: 52 }), R(7), theme::ACCENT_TOP, theme::ACCENT, theme::ACCENT, 0, 0.0);
+    draw_dot(mem_dc, SX(32), SY(40), (4.5 * f_scale) as i32, rgb(255, 255, 255));
+    text(RECT { left: 52, top: 24, right: 170, bottom: 56 }, f_brand, theme::TEXT, "EdgeFlow", DT_LEFT_VCENTER);
 
-    // Sidebar Tabs with gradient active pill & hover highlight
-    SelectObject(mem_dc, f_btn);
     for (id, label, rc) in NAV_TABS {
         let sel = tab == id;
-        let hov = !sel && rc.contains(hx, hy);
-        let drc = S(rc);
         if sel {
-            draw_grad_card(mem_dc, drc, R(11), rgb(34, 72, 146), rgb(24, 52, 108), rgb(96, 165, 250), 190, 1.2);
-            let pill = S(RECT { left: rc.left + 4, top: rc.top + 10, right: rc.left + 7, bottom: rc.bottom - 10 });
-            draw_grad_card(mem_dc, pill, 2, rgb(56, 189, 248), rgb(59, 130, 246), rgb(56, 189, 248), 0, 0.0);
-            SetTextColor(mem_dc, rgb(255, 255, 255));
-        } else if hov {
-            draw_grad_card(mem_dc, drc, R(11), rgb(24, 31, 46), rgb(20, 26, 39), rgb(55, 72, 102), 120, 1.0);
-            SetTextColor(mem_dc, rgb(226, 232, 240));
-        } else {
-            SetTextColor(mem_dc, rgb(148, 163, 184));
+            draw_grad_card(mem_dc, S(rc), R(10), theme::ACCENT_SOFT, theme::ACCENT_SOFT, theme::ACCENT_SOFT, 0, 0.0);
+            let pill = S(RECT { left: rc.left + 4, top: rc.top + 12, right: rc.left + 7, bottom: rc.bottom - 12 });
+            draw_grad_card(mem_dc, pill, 2, theme::ACCENT, theme::ACCENT, theme::ACCENT, 0, 0.0);
+        } else if hov(rc) {
+            draw_grad_card(mem_dc, S(rc), R(10), theme::NAV_HOVER, theme::NAV_HOVER, theme::NAV_HOVER, 0, 0.0);
         }
-        let mut tr = S(RECT { left: rc.left + 16, top: rc.top, right: rc.right - 8, bottom: rc.bottom });
-        DrawTextW(mem_dc, to_wide(label).as_ptr(), -1, &mut tr, DT_LEFT_VCENTER);
+        let color = if sel { theme::ACCENT_TEXT } else if hov(rc) { theme::TEXT } else { theme::TEXT_2 };
+        text(RECT { left: rc.left + 16, top: rc.top, right: rc.right - 8, bottom: rc.bottom }, f_btn, color, label, DT_LEFT_VCENTER);
     }
 
-    // Content Area by Active Tab
     match tab {
         0 => {
-            SelectObject(mem_dc, f_h2);
-            SetTextColor(mem_dc, rgb(244, 247, 255));
-            let mut rt = S(RECT { left: 204, top: 24, right: 820, bottom: 52 });
-            DrawTextW(mem_dc, to_wide("多屏设备拓扑与双向键鼠").as_ptr(), -1, &mut rt, DT_LEFT_VCENTER);
+            header("多屏设备拓扑与双向键鼠", "鼠标抵住边缘即可穿屏 · 点击左/右手机卡片可单选或多选目标设备");
 
-            SelectObject(mem_dc, f_sub);
-            SetTextColor(mem_dc, rgb(135, 150, 175));
-            let mut rs = S(RECT { left: 204, top: 54, right: 820, bottom: 76 });
-            DrawTextW(mem_dc, to_wide("鼠标抵住边缘即可穿屏 · 点击左/右手机卡片可单选或多选目标设备").as_ptr(), -1, &mut rs, DT_LEFT_VCENTER);
-
-            // Topology connector lines between Left Phone <-> PC <-> Right Phone
             let cy_link = SY(190);
-            ui_gdiplus::draw_aa_line(mem_dc, SX(378), cy_link, SX(394), cy_link, if l_ok { rgb(56, 189, 248) } else { rgb(52, 64, 88) }, if l_ok { 210 } else { 90 }, 2.0 * f_scale);
-            ui_gdiplus::draw_aa_line(mem_dc, SX(634), cy_link, SX(650), cy_link, if r_ok { rgb(56, 189, 248) } else { rgb(52, 64, 88) }, if r_ok { 210 } else { 90 }, 2.0 * f_scale);
+            for (x0, x1, ok) in [(378, 394, l_ok), (634, 650, r_ok)] {
+                ui_gdiplus::draw_aa_line(mem_dc, SX(x0), cy_link, SX(x1), cy_link, if ok { theme::ACCENT_TOP } else { theme::BORDER_HOVER }, 255, 2.0 * f_scale);
+            }
 
-            // 3 Topology Device Cards
-            let rc_l = RC_CARD_L;
             let rc_pc = RECT { left: 394, top: 88, right: 634, bottom: 292 };
-            let rc_r = RC_CARD_R;
-
             let tier_label = |t: &str| match t {
                 "L2" => "L2 原生光标",
                 "L1" => "L1 兼容光标",
                 _ => "L0 音视频反控",
             };
             for (rc, act, ok, is_pc, sel, title, sub, badge_txt) in [
-                (rc_l, active == ActiveScreen::LeftPhone, l_ok, false, l_sel, if l_ok { l_name.as_str() } else { "左侧设备" }, if l_ok { online_meta(0, l_rtt) } else { "等待连接".to_string() }, tier_label(&l_tier)),
+                (RC_CARD_L, active == ActiveScreen::LeftPhone, l_ok, false, l_sel, if l_ok { l_name.as_str() } else { "左侧设备" }, if l_ok { online_meta(0, l_rtt) } else { "等待连接".to_string() }, tier_label(&l_tier)),
                 (rc_pc, active == ActiveScreen::Pc, true, true, false, "本机 Windows", format!("{} × {}", pc_w, pc_h), ""),
-                (rc_r, active == ActiveScreen::RightPhone, r_ok, false, r_sel, if r_ok { r_name.as_str() } else { "右侧设备" }, if r_ok { online_meta(1, r_rtt) } else { "等待连接".to_string() }, tier_label(&r_tier)),
+                (RC_CARD_R, active == ActiveScreen::RightPhone, r_ok, false, r_sel, if r_ok { r_name.as_str() } else { "右侧设备" }, if r_ok { online_meta(1, r_rtt) } else { "等待连接".to_string() }, tier_label(&r_tier)),
             ] {
-                let hov = !is_pc && rc.contains(hx, hy);
-                let (top_c, bot_c) = if act {
-                    (rgb(26, 46, 86), rgb(18, 30, 56))
-                } else if hov {
-                    (rgb(26, 33, 48), rgb(19, 24, 36))
-                } else {
-                    (rgb(22, 27, 39), rgb(17, 21, 31))
-                };
-                let (border_col, border_a, bw) = if act {
-                    (rgb(59, 130, 246), 240, 2.0)
+                let h_card = !is_pc && hov(rc);
+                let fill = if act { theme::ACCENT_SOFT } else if h_card { theme::CARD_HOVER } else { theme::CARD };
+                let (border, bw) = if act {
+                    (theme::ACCENT, 2.0)
                 } else if sel {
-                    (rgb(56, 189, 248), 210, 1.6)
-                } else if hov {
-                    (rgb(88, 114, 160), 180, 1.2)
-                } else if ok {
-                    (rgb(48, 68, 102), 180, 1.0)
+                    (theme::ACCENT_TOP, 1.6)
+                } else if h_card {
+                    (theme::BORDER_HOVER, 1.2)
                 } else {
-                    (rgb(38, 46, 64), 140, 1.0)
+                    (theme::BORDER, 1.0)
                 };
-                draw_grad_card(mem_dc, S(rc), R(16), top_c, bot_c, border_col, border_a, bw * f_scale.min(1.4));
+                draw_shadow(mem_dc, S(rc), R(16));
+                draw_grad_card(mem_dc, S(rc), R(16), fill, fill, border, 255, bw * f_scale.min(1.4));
 
                 let cx = (rc.left + rc.right) / 2;
                 if is_pc {
-                    draw_grad_card(mem_dc, S(RECT { left: cx - 50, top: 118, right: cx + 50, bottom: 178 }), R(8), rgb(14, 20, 32), rgb(10, 14, 24), rgb(59, 130, 246), 220, 1.8);
-                    draw_grad_card(mem_dc, S(RECT { left: cx - 18, top: 183, right: cx + 18, bottom: 188 }), 3, rgb(59, 130, 246), rgb(37, 99, 235), rgb(59, 130, 246), 0, 0.0);
+                    draw_grad_card(mem_dc, S(RECT { left: cx - 50, top: 118, right: cx + 50, bottom: 178 }), R(8), theme::SCREEN_TOP, theme::SCREEN_BOT, theme::ACCENT, 255, 1.8);
+                    draw_grad_card(mem_dc, S(RECT { left: cx - 18, top: 183, right: cx + 18, bottom: 188 }), 3, theme::ACCENT, theme::ACCENT, theme::ACCENT, 0, 0.0);
                 } else {
-                    draw_grad_card(mem_dc, S(RECT { left: cx - 22, top: 114, right: cx + 22, bottom: 186 }), R(9), rgb(14, 20, 32), rgb(10, 14, 24), if ok { rgb(56, 189, 248) } else { rgb(66, 76, 98) }, 220, 1.6);
+                    let (p_fill, p_border) = if ok { (theme::SCREEN_TOP, theme::ACCENT_TOP) } else { (theme::NAV_HOVER, theme::BORDER_HOVER) };
+                    draw_grad_card(mem_dc, S(RECT { left: cx - 22, top: 114, right: cx + 22, bottom: 186 }), R(9), p_fill, p_fill, p_border, 255, 1.6);
+                    draw_grad_card(mem_dc, S(RECT { left: cx - 7, top: 177, right: cx + 7, bottom: 180 }), 2, p_border, p_border, p_border, 0, 0.0);
                     if ok {
-                        draw_glow_dot(mem_dc, SX(rc.left + 20), SY(rc.top + 20), (4.0 * f_scale) as i32, rgb(34, 197, 94));
+                        draw_glow_dot(mem_dc, SX(rc.left + 20), SY(rc.top + 20), (4.0 * f_scale) as i32, theme::GREEN);
                     } else {
-                        draw_dot(mem_dc, SX(rc.left + 20), SY(rc.top + 20), (3.5 * f_scale) as i32, rgb(94, 104, 124));
+                        draw_dot(mem_dc, SX(rc.left + 20), SY(rc.top + 20), (3.5 * f_scale) as i32, theme::MUTED);
                     }
                     if sel {
                         let badge = RECT { left: rc.right - 66, top: rc.top + 10, right: rc.right - 10, bottom: rc.top + 30 };
-                        draw_grad_card(mem_dc, S(badge), R(9), rgb(22, 68, 118), rgb(16, 48, 86), rgb(56, 189, 248), 180, 1.0);
-                        SelectObject(mem_dc, f_sub);
-                        SetTextColor(mem_dc, rgb(186, 230, 253));
-                        let mut rb = S(badge);
-                        DrawTextW(mem_dc, to_wide("✓ 已选").as_ptr(), -1, &mut rb, DT_CENTER_VCENTER);
+                        draw_grad_card(mem_dc, S(badge), R(9), theme::ACCENT_SOFT, theme::ACCENT_SOFT, theme::ACCENT_SOFT_BORDER, 255, 1.0);
+                        text(badge, f_sub, theme::ACCENT_TEXT, "✓ 已选", DT_CENTER_VCENTER);
                     }
                 }
-                SelectObject(mem_dc, f_btn);
-                SetTextColor(mem_dc, rgb(245, 248, 255));
-                let mut t1 = S(RECT { left: rc.left + 8, top: 204, right: rc.right - 8, bottom: 230 });
-                DrawTextW(mem_dc, to_wide(title).as_ptr(), -1, &mut t1, DT_CENTER_VCENTER);
-                SelectObject(mem_dc, f_sub);
-                SetTextColor(mem_dc, if ok { rgb(74, 222, 128) } else { rgb(125, 138, 160) });
-                let mut t2 = S(RECT { left: rc.left + 8, top: 232, right: rc.right - 8, bottom: 254 });
-                DrawTextW(mem_dc, to_wide(&sub).as_ptr(), -1, &mut t2, DT_CENTER_VCENTER);
+                text(RECT { left: rc.left + 8, top: 204, right: rc.right - 8, bottom: 230 }, f_btn, theme::TEXT, title, DT_CENTER_VCENTER);
+                text(RECT { left: rc.left + 8, top: 232, right: rc.right - 8, bottom: 254 }, f_sub, if ok && !is_pc { theme::GREEN_TEXT } else { theme::TEXT_3 }, &sub, DT_CENTER_VCENTER);
                 if !is_pc && ok {
                     let tier_pill = RECT { left: cx - 54, top: 258, right: cx + 54, bottom: 280 };
                     let (t_fill, t_border, t_txt) = if badge_txt.starts_with("L2") {
-                        (rgb(18, 58, 92), rgb(56, 189, 248), rgb(125, 211, 252))
+                        (rgb(224, 242, 254), rgb(125, 211, 252), rgb(3, 105, 161))
                     } else if badge_txt.starts_with("L1") {
-                        (rgb(56, 48, 20), rgb(234, 179, 8), rgb(253, 224, 71))
+                        (rgb(254, 249, 195), rgb(250, 204, 21), rgb(161, 98, 7))
                     } else {
-                        (rgb(34, 42, 58), rgb(100, 116, 139), rgb(148, 163, 184))
+                        (rgb(241, 245, 249), rgb(203, 213, 225), rgb(71, 85, 105))
                     };
-                    draw_grad_card(mem_dc, S(tier_pill), R(8), t_fill, t_fill, t_border, 150, 1.0);
-                    SetTextColor(mem_dc, t_txt);
-                    let mut t3 = S(tier_pill);
-                    DrawTextW(mem_dc, to_wide(badge_txt).as_ptr(), -1, &mut t3, DT_CENTER_VCENTER);
+                    draw_grad_card(mem_dc, S(tier_pill), R(8), t_fill, t_fill, t_border, 255, 1.0);
+                    text(tier_pill, f_sub, t_txt, badge_txt, DT_CENTER_VCENTER);
                 }
             }
 
-            // Action Row 1 for Tab 0
-            let hov_edge = RC_T0_EDGE.contains(hx, hy);
-            draw_grad_card(
-                mem_dc,
-                S(RC_T0_EDGE),
-                R(12),
-                if hov_edge { rgb(28, 35, 50) } else { rgb(22, 27, 39) },
-                rgb(17, 21, 31),
-                if edge_on { rgb(59, 130, 246) } else { rgb(48, 58, 80) },
-                if edge_on { 210 } else { 150 },
-                1.2,
-            );
-            SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(238, 242, 252));
-            let mut re = S(RECT { left: RC_T0_EDGE.left + 16, top: RC_T0_EDGE.top, right: RC_T0_EDGE.right - 56, bottom: RC_T0_EDGE.bottom });
-            DrawTextW(mem_dc, to_wide("边缘键鼠穿屏").as_ptr(), -1, &mut re, DT_LEFT_VCENTER);
-            draw_switch_scaled(mem_dc, SX(RC_T0_EDGE.right - 56), SY(RC_T0_EDGE.top + 14), f_scale, edge_on);
-
-            let hov_sync = RC_T0_SYNC.contains(hx, hy);
-            draw_grad_card(
-                mem_dc,
-                S(RC_T0_SYNC),
-                R(12),
-                if hov_sync { rgb(59, 130, 246) } else { rgb(44, 112, 242) },
-                rgb(29, 78, 216),
-                rgb(96, 165, 250),
-                200,
-                1.0,
-            );
-            SetTextColor(mem_dc, rgb(255, 255, 255));
-            let mut rsy = S(RC_T0_SYNC);
-            DrawTextW(mem_dc, to_wide("刷新连接设备").as_ptr(), -1, &mut rsy, DT_CENTER_VCENTER);
-
-            let hov_swap = RC_T0_SWAP.contains(hx, hy);
-            draw_grad_card(
-                mem_dc,
-                S(RC_T0_SWAP),
-                R(12),
-                if hov_swap { rgb(36, 44, 62) } else { rgb(28, 35, 50) },
-                rgb(20, 25, 37),
-                rgb(64, 80, 110),
-                170,
-                1.0,
-            );
-            SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(228, 235, 248));
-            let mut rsw = S(RC_T0_SWAP);
-            DrawTextW(mem_dc, to_wide("左右设备互换").as_ptr(), -1, &mut rsw, DT_CENTER_VCENTER);
-
-            // Connection Methods Row 2 on Home Tab
-            for (rc, lbl, tcol, bcol, brd) in [
-                (RC_T0_HOTSPOT, "扫码连接手机", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
-            ] {
-                let hov = rc.contains(hx, hy);
-                draw_grad_card(mem_dc, S(rc), R(11), if hov { brd } else { tcol }, bcol, brd, if hov { 240 } else { 170 }, 1.1);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-                let mut rl = S(rc);
-                DrawTextW(mem_dc, to_wide(lbl).as_ptr(), -1, &mut rl, DT_CENTER_VCENTER);
-            }
+            toggle_row(RC_T0_EDGE, "边缘键鼠穿屏", edge_on, 14);
+            button(RC_T0_SYNC, Btn::Primary, "刷新连接设备");
+            button(RC_T0_SWAP, Btn::Secondary, "左右设备互换");
+            button(RC_T0_HOTSPOT, Btn::Success, "扫码连接手机");
             if has_pocketfs {
-                let hov = RC_T0_POCKETFS.contains(hx, hy);
-                draw_grad_card(mem_dc, S(RC_T0_POCKETFS), R(11), if hov { rgb(30, 74, 138) } else { rgb(22, 54, 104) }, rgb(16, 38, 76), rgb(56, 189, 248), 180, 1.1);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(240, 249, 255));
-                let mut rp = S(RC_T0_POCKETFS);
-                DrawTextW(mem_dc, to_wide("联动挂载 Z: 盘").as_ptr(), -1, &mut rp, DT_CENTER_VCENTER);
+                button(RC_T0_POCKETFS, Btn::Secondary, "联动挂载 Z: 盘");
             }
 
-            {
-                // New phones are verified in a separate two-sided pairing dialog; show this PC's key
-                // fingerprint so users can cross-check it on the phone.
-                let banner = RECT { left: 204, top: 422, right: 824, bottom: 460 };
-                draw_grad_card(mem_dc, S(banner), R(11), rgb(24, 46, 86), rgb(18, 34, 66), rgb(56, 189, 248), 210, 1.2);
-                SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(220, 232, 255));
-                let mut rfp = S(RECT { left: banner.left + 14, top: banner.top, right: banner.right - 10, bottom: banner.bottom });
-                DrawTextW(mem_dc, to_wide(&format!("🔒 新手机：点「扫码连接手机」，用手机 EdgeFlow 扫码 · 本机指纹 {}", local_fp)).as_ptr(), -1, &mut rfp, DT_LEFT_VCENTER);
-            }
+            // New phones pair by scanning; this PC's fingerprint lets users cross-check on the phone.
+            let banner = RECT { left: 204, top: 422, right: 824, bottom: 460 };
+            draw_grad_card(mem_dc, S(banner), R(10), theme::ACCENT_SOFT, theme::ACCENT_SOFT, theme::ACCENT_SOFT_BORDER, 255, 1.0);
+            text(RECT { left: banner.left + 14, top: banner.top, right: banner.right - 10, bottom: banner.bottom }, f_sub, theme::BANNER_TEXT,
+                &format!("🔒 新手机：点「扫码连接手机」，用手机 EdgeFlow 扫码 · 本机指纹 {}", local_fp), DT_LEFT_VCENTER);
         }
         1 => {
-            SelectObject(mem_dc, f_h2); SetTextColor(mem_dc, rgb(244, 247, 255));
-            let mut rt = S(RECT { left: 204, top: 24, right: 820, bottom: 52 });
-            DrawTextW(mem_dc, to_wide("无线高清虚拟摄像头与双向音频").as_ptr(), -1, &mut rt, DT_LEFT_VCENTER);
+            header("无线高清虚拟摄像头与双向音频", "");
+            text(RECT { left: 204, top: 74, right: 820, bottom: 96 }, f_sub, theme::TEXT_3, "虚拟摄像头 (微信 / 腾讯会议 / OBS 直认 EdgeFlow Wireless Camera)", DT_LEFT_VCENTER);
+            toggle_row(RC_T1_CS, "Center Stage 智能跟拍", cs_on, 17);
+            button(RC_T1_LENS, Btn::Secondary, "前/后摄切换");
+            button(RC_T1_TORCH, Btn::Secondary, "旋转画面 90°");
+            button(RC_T1_VCAM, Btn::Primary, "注册虚拟摄像头驱动");
+            button(RC_T1_PREVIEW, Btn::Success, "打开摄像头实时窗口");
 
-            SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(135, 150, 175));
-            let mut r1 = S(RECT { left: 204, top: 74, right: 820, bottom: 96 });
-            DrawTextW(mem_dc, to_wide("虚拟摄像头 (微信 / 腾讯会议 / OBS 直认 EdgeFlow Wireless Camera)").as_ptr(), -1, &mut r1, DT_LEFT_VCENTER);
+            text(RECT { left: 204, top: 250, right: 820, bottom: 272 }, f_sub, theme::TEXT_3, "双向低延迟音频互联 (48kHz 立体声)", DT_LEFT_VCENTER);
+            toggle_row(RC_T1_PH2PC, "手机声音 → 电脑/耳机", ph2pc, 19);
+            toggle_row(RC_T1_PC2PH, "电脑声音 → 手机/耳机", pc2ph, 19);
 
-            draw_grad_card(mem_dc, S(RC_T1_CS), R(12), rgb(24, 30, 44), rgb(18, 22, 33), if cs_on { rgb(59, 130, 246) } else { rgb(48, 58, 80) }, 190, 1.1);
-            SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(238, 242, 252));
-            let mut rcs = S(RECT { left: RC_T1_CS.left + 16, top: RC_T1_CS.top, right: RC_T1_CS.right - 56, bottom: RC_T1_CS.bottom });
-            DrawTextW(mem_dc, to_wide("Center Stage 智能跟拍").as_ptr(), -1, &mut rcs, DT_LEFT_VCENTER);
-            draw_switch_scaled(mem_dc, SX(RC_T1_CS.right - 56), SY(RC_T1_CS.top + 17), f_scale, cs_on);
-
-            for (rc, lbl) in [(RC_T1_LENS, "前/后摄切换"), (RC_T1_TORCH, "旋转画面 90°")] {
-                let hov = rc.contains(hx, hy);
-                draw_grad_card(mem_dc, S(rc), R(12), if hov { rgb(36, 44, 62) } else { rgb(28, 35, 50) }, rgb(20, 25, 37), rgb(64, 80, 110), 170, 1.0);
-                SetTextColor(mem_dc, rgb(228, 235, 248));
-                let mut rl = S(rc);
-                DrawTextW(mem_dc, to_wide(lbl).as_ptr(), -1, &mut rl, DT_CENTER_VCENTER);
-            }
-
-            draw_grad_card(mem_dc, S(RC_T1_VCAM), R(12), rgb(44, 112, 242), rgb(29, 78, 216), rgb(96, 165, 250), 200, 1.0);
-            SetTextColor(mem_dc, rgb(255, 255, 255));
-            let mut rvc = S(RC_T1_VCAM);
-            DrawTextW(mem_dc, to_wide("注册虚拟摄像头驱动").as_ptr(), -1, &mut rvc, DT_CENTER_VCENTER);
-
-            draw_grad_card(mem_dc, S(RC_T1_PREVIEW), R(12), rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153), 190, 1.0);
-            SetTextColor(mem_dc, rgb(255, 255, 255));
-            let mut rpv = S(RC_T1_PREVIEW);
-            DrawTextW(mem_dc, to_wide("打开摄像头实时窗口").as_ptr(), -1, &mut rpv, DT_CENTER_VCENTER);
-
-            SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(135, 150, 175));
-            let mut r2 = S(RECT { left: 204, top: 250, right: 820, bottom: 272 });
-            DrawTextW(mem_dc, to_wide("双向低延迟音频互联 (48kHz 立体声)").as_ptr(), -1, &mut r2, DT_LEFT_VCENTER);
-
-            for (rc, lbl, st) in [(RC_T1_PH2PC, "手机声音 → 电脑/耳机", ph2pc), (RC_T1_PC2PH, "电脑声音 → 手机/耳机", pc2ph)] {
-                draw_grad_card(mem_dc, S(rc), R(12), rgb(24, 30, 44), rgb(18, 22, 33), if st { rgb(59, 130, 246) } else { rgb(48, 58, 80) }, 190, 1.1);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(238, 242, 252));
-                let mut ra = S(RECT { left: rc.left + 16, top: rc.top, right: rc.right - 56, bottom: rc.bottom });
-                DrawTextW(mem_dc, to_wide(lbl).as_ptr(), -1, &mut ra, DT_LEFT_VCENTER);
-                draw_switch_scaled(mem_dc, SX(rc.right - 56), SY(rc.top + 19), f_scale, st);
-            }
-
-            SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(135, 150, 175));
-            let mut r3 = S(RECT { left: 204, top: 356, right: 820, bottom: 376 });
-            DrawTextW(mem_dc, to_wide("音频与控制目标设备（支持同时选中多台，默认左侧）").as_ptr(), -1, &mut r3, DT_LEFT_VCENTER);
-
+            text(RECT { left: 204, top: 356, right: 820, bottom: 376 }, f_sub, theme::TEXT_3, "音频与控制目标设备（支持同时选中多台，默认左侧）", DT_LEFT_VCENTER);
             for (rc, lbl, sel) in [
                 (RC_T1_SEL_L, format!("{} 左侧 · {}", if l_sel { "✓" } else { "○" }, if l_ok { l_name.as_str() } else { "未连" }), l_sel),
                 (RC_T1_SEL_R, format!("{} 右侧 · {}", if r_sel { "✓" } else { "○" }, if r_ok { r_name.as_str() } else { "未连" }), r_sel),
             ] {
-                draw_grad_card(mem_dc, S(rc), R(11), if sel { rgb(26, 56, 108) } else { rgb(22, 27, 39) }, if sel { rgb(18, 38, 76) } else { rgb(17, 21, 31) }, if sel { rgb(56, 189, 248) } else { rgb(48, 58, 80) }, 190, if sel { 1.5 } else { 1.0 });
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, if sel { rgb(255, 255, 255) } else { rgb(148, 163, 184) });
-                let mut rs = S(rc);
-                DrawTextW(mem_dc, to_wide(&lbl).as_ptr(), -1, &mut rs, DT_CENTER_VCENTER);
+                if sel {
+                    draw_grad_card(mem_dc, S(rc), R(10), theme::ACCENT_SOFT, theme::ACCENT_SOFT, theme::ACCENT, 255, 1.5);
+                } else {
+                    panel(rc, 10, if hov(rc) { theme::BORDER_HOVER } else { theme::BORDER });
+                }
+                text(rc, f_btn, if sel { theme::ACCENT_TEXT } else { theme::TEXT_2 }, &lbl, DT_CENTER_VCENTER);
             }
         }
         2 => {
-            SelectObject(mem_dc, f_h2); SetTextColor(mem_dc, rgb(244, 247, 255));
-            let mut rt = S(RECT { left: 204, top: 24, right: 820, bottom: 52 });
-            DrawTextW(mem_dc, to_wide("双端消息通知互通与剪贴板同步").as_ptr(), -1, &mut rt, DT_LEFT_VCENTER);
-
-            for (rc, lbl, primary) in [(RC_T2_SEND_NOTIF, "发送测试通知到手机", true), (RC_T2_SYNC_CLIP, "同步电脑剪贴板到手机", false)] {
-                draw_grad_card(mem_dc, S(rc), R(12), if primary { rgb(44, 112, 242) } else { rgb(28, 35, 50) }, if primary { rgb(29, 78, 216) } else { rgb(20, 25, 37) }, if primary { rgb(96, 165, 250) } else { rgb(64, 80, 110) }, 190, 1.0);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-                let mut rl = S(rc);
-                DrawTextW(mem_dc, to_wide(lbl).as_ptr(), -1, &mut rl, DT_CENTER_VCENTER);
-            }
+            header("双端消息通知互通与剪贴板同步", "");
+            button(RC_T2_SEND_NOTIF, Btn::Primary, "发送测试通知到手机");
+            button(RC_T2_SYNC_CLIP, Btn::Secondary, "同步电脑剪贴板到手机");
 
             let box_rc = RECT { left: 204, top: 164, right: 824, bottom: 430 };
-            draw_grad_card(mem_dc, S(box_rc), R(14), rgb(20, 25, 37), rgb(16, 20, 30), rgb(48, 58, 80), 170, 1.0);
-            SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(185, 198, 220));
+            panel(box_rc, 14, theme::BORDER);
             let body = if notifs.is_empty() {
                 "暂无手机通知 · 在手机端「互联」页开启通知转发或点击发送测试通知即可实时同步到此面板".to_string()
             } else {
                 notifs.join("\n\n")
             };
-            let mut rb = S(RECT { left: box_rc.left + 16, top: box_rc.top + 16, right: box_rc.right - 16, bottom: box_rc.bottom - 16 });
-            DrawTextW(mem_dc, to_wide(&body).as_ptr(), -1, &mut rb, 0x0010); // DT_WORDBREAK
+            text(RECT { left: box_rc.left + 18, top: box_rc.top + 16, right: box_rc.right - 18, bottom: box_rc.bottom - 16 }, f_sub,
+                if notifs.is_empty() { theme::TEXT_3 } else { theme::TEXT_2 }, &body, 0x0010); // DT_WORDBREAK
         }
         _ => {
-            SelectObject(mem_dc, f_h2); SetTextColor(mem_dc, rgb(244, 247, 255));
-            let mut rt = S(RECT { left: 204, top: 24, right: 820, bottom: 52 });
-            DrawTextW(mem_dc, to_wide("安全快捷键与系统设置").as_ptr(), -1, &mut rt, DT_LEFT_VCENTER);
-
+            header("安全快捷键与系统设置", "");
             let info_rc = RECT { left: 204, top: 84, right: 824, bottom: 256 };
-            draw_grad_card(mem_dc, S(info_rc), R(14), rgb(20, 25, 37), rgb(16, 20, 30), rgb(48, 58, 80), 170, 1.0);
-            SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(195, 206, 226));
-            let guide = "• 紧急切回电脑：快速连按两下 Esc / Ctrl+Alt+Esc / Ctrl+Shift+Esc\n\n• 断线防锁死保护：手机断开或超时 250ms 自动释放 Windows 键鼠\n\n• EdgeLink v2 免 ADB：TCP :27210 (ChaCha20 加密) + UDP :27212 (打洞复用)\n\n• 共享信任库：%APPDATA%\\EdgeLink\\peers.json (与 PocketFS 互通一次配对)";
-            let mut rg = S(RECT { left: info_rc.left + 18, top: info_rc.top + 18, right: info_rc.right - 18, bottom: info_rc.bottom - 18 });
-            DrawTextW(mem_dc, to_wide(guide).as_ptr(), -1, &mut rg, 0x0010);
+            panel(info_rc, 14, theme::BORDER);
+            let guide = "• 紧急切回电脑：快速连按两下 Esc / Ctrl+Alt+Esc / Ctrl+Shift+Esc\n\n• 断线防锁死保护：手机断开或超时 250ms 自动释放 Windows 键鼠\n\n• EdgeLink/3 端到端加密 (X25519 + AES-256-GCM)：TCP :27210 控制 + UDP :27212 实时通道\n\n• 共享信任库：%APPDATA%\\EdgeLink\\peers.json (与 PocketFS 互通一次配对)";
+            text(RECT { left: info_rc.left + 18, top: info_rc.top + 18, right: info_rc.right - 18, bottom: info_rc.bottom - 18 }, f_sub, theme::TEXT_2, guide, 0x0010);
 
-            for (rc, lbl, tcol, bcol, brd) in [
-                (RC_T3_TRAY, "最小化到系统托盘", rgb(28, 35, 50), rgb(20, 25, 37), rgb(64, 80, 110)),
-                (RC_T3_QR_L2, "无线扫码激活 L2", rgb(44, 112, 242), rgb(29, 78, 216), rgb(96, 165, 250)),
-                (RC_T3_HOTSPOT, "扫码连接手机", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
-            ] {
-                draw_grad_card(mem_dc, S(rc), R(12), tcol, bcol, brd, 190, 1.0);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-                let mut rtr = S(rc);
-                DrawTextW(mem_dc, to_wide(lbl).as_ptr(), -1, &mut rtr, DT_CENTER_VCENTER);
-            }
+            button(RC_T3_TRAY, Btn::Secondary, "最小化到系统托盘");
+            button(RC_T3_QR_L2, Btn::Primary, "无线扫码激活 L2");
+            button(RC_T3_HOTSPOT, Btn::Success, "扫码连接手机");
             if has_pocketfs {
-                draw_grad_card(mem_dc, S(RC_T3_POCKETFS), R(12), rgb(22, 54, 104), rgb(16, 38, 76), rgb(56, 189, 248), 190, 1.0);
-                SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-                let mut rp = S(RC_T3_POCKETFS);
-                DrawTextW(mem_dc, to_wide("联动挂载 Z: 盘 (PocketFS)").as_ptr(), -1, &mut rp, DT_CENTER_VCENTER);
+                button(RC_T3_POCKETFS, Btn::Secondary, "联动挂载 Z: 盘 (PocketFS)");
             }
         }
     }
 
     if let Some((ref qr_title, ref qr_payload)) = qr_overlay {
-        ui_gdiplus::draw_aa_alpha_rect(mem_dc, 0, 0, w, h, rgb(6, 9, 15), 185);
+        ui_gdiplus::draw_aa_alpha_rect(mem_dc, 0, 0, w, h, theme::SHADOW, 110);
         let modal = RECT { left: 320, top: 76, right: 720, bottom: 444 };
-        draw_grad_card(mem_dc, S(modal), R(16), rgb(22, 28, 42), rgb(15, 19, 30), rgb(56, 189, 248), 230, 1.8);
-        SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-        let mut rqt = S(RECT { left: modal.left + 12, top: modal.top + 12, right: modal.right - 12, bottom: modal.top + 44 });
-        DrawTextW(mem_dc, to_wide(qr_title).as_ptr(), -1, &mut rqt, DT_CENTER_VCENTER);
+        draw_shadow(mem_dc, S(modal), R(16));
+        draw_grad_card(mem_dc, S(modal), R(16), theme::CARD, theme::CARD, theme::BORDER, 255, 1.0);
+        text(RECT { left: modal.left + 12, top: modal.top + 10, right: modal.right - 12, bottom: modal.top + 40 }, f_btn, theme::TEXT, qr_title, DT_CENTER_VCENTER);
 
         if let Some(m) = qr::encode_qr(qr_payload) {
-            let box_size = (232.0 * f_scale) as i32;
+            let box_size = (216.0 * f_scale) as i32;
             let cell = (box_size / (m.size as i32 + 4)).max(3);
             let total = cell * (m.size as i32 + 4);
             let ox = SX(520) - total / 2;
-            let oy = SY(230) - total / 2;
-            draw_grad_card(mem_dc, RECT { left: ox - 6, top: oy - 6, right: ox + total + 6, bottom: oy + total + 6 }, R(10), rgb(255, 255, 255), rgb(255, 255, 255), rgb(226, 232, 240), 255, 1.0);
+            let oy = SY(236) - total / 2;
+            draw_grad_card(mem_dc, RECT { left: ox - 6, top: oy - 6, right: ox + total + 6, bottom: oy + total + 6 }, R(10), rgb(255, 255, 255), rgb(255, 255, 255), theme::BORDER, 255, 1.0);
             let black_br = CreateSolidBrush(rgb(15, 18, 25));
             for y in 0..m.size {
                 for x in 0..m.size {
@@ -889,25 +821,16 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
         }
         let hint = APP.get().map(|a| lock(a).qr_hint.clone()).unwrap_or_default();
         if !hint.is_empty() {
-            SelectObject(mem_dc, f_sub);
-            SetTextColor(mem_dc, rgb(168, 182, 206));
-            let mut rh = S(RECT { left: modal.left + 16, top: 350, right: modal.right - 16, bottom: 388 });
-            DrawTextW(mem_dc, to_wide(&hint).as_ptr(), -1, &mut rh, 0x0001 | 0x0010);
+            text(RECT { left: modal.left + 16, top: 350, right: modal.right - 16, bottom: 388 }, f_sub, theme::TEXT_3, &hint, 0x0001 | 0x0010);
         }
-        draw_grad_card(mem_dc, S(RC_QR_CLOSE), R(10), rgb(44, 54, 78), rgb(32, 40, 58), rgb(96, 115, 150), 190, 1.0);
-        SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
-        let mut rqc = S(RC_QR_CLOSE);
-        DrawTextW(mem_dc, to_wide("关闭").as_ptr(), -1, &mut rqc, DT_CENTER_VCENTER);
+        button(RC_QR_CLOSE, Btn::Secondary, "关闭");
     }
 
-    // Bottom Status Capsule Bar
+    // Bottom status capsule.
     let status_bar = RECT { left: 204, top: 466, right: 824, bottom: 494 };
-    draw_grad_card(mem_dc, S(status_bar), R(8), rgb(17, 22, 34), rgb(14, 18, 28), rgb(42, 54, 78), 140, 1.0);
-    draw_glow_dot(mem_dc, SX(218), SY(480), (3.2 * f_scale) as i32, if l_ok || r_ok { rgb(34, 197, 94) } else { rgb(56, 189, 248) });
-    SelectObject(mem_dc, f_sub);
-    SetTextColor(mem_dc, rgb(168, 182, 206));
-    let mut rf = S(RECT { left: 230, top: 466, right: 816, bottom: 494 });
-    DrawTextW(mem_dc, to_wide(&toast).as_ptr(), -1, &mut rf, DT_LEFT_VCENTER);
+    draw_grad_card(mem_dc, S(status_bar), R(8), theme::CARD, theme::CARD, theme::BORDER, 255, 1.0);
+    draw_glow_dot(mem_dc, SX(218), SY(480), (3.2 * f_scale) as i32, if l_ok || r_ok { theme::GREEN } else { theme::ACCENT_TOP });
+    text(RECT { left: 230, top: 466, right: 816, bottom: 494 }, f_sub, theme::TEXT_2, &toast, DT_LEFT_VCENTER);
 
     BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, 0x00CC_0020);
     DeleteObject(f_brand); DeleteObject(f_h2); DeleteObject(f_btn); DeleteObject(f_sub);
@@ -1472,7 +1395,7 @@ fn main() {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
             160, 120, WIN_W, WIN_H, null_mut(), null_mut(), hinst, null_mut(),
         );
-        let dark: u32 = 1;
+        let dark: u32 = 0; // light title bar to match the light theme
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
         app_state.lock().unwrap_or_else(PoisonError::into_inner).hwnd = hwnd as usize;
         SetTimer(hwnd, 1, 300, null_mut());
