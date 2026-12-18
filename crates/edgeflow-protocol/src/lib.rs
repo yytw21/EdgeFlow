@@ -1,5 +1,6 @@
 pub mod acoustic;
 pub mod adpcm;
+pub mod scan_pair;
 pub mod secure;
 pub mod trust;
 pub mod edgelink;

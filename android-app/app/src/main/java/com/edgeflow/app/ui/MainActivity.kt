@@ -115,7 +115,19 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener { showTrustedPcsDialog() }
         }
-        topBar.addView(dot); topBar.addView(brand); topBar.addView(ipChip)
+        val scanChip = TextView(this).apply {
+            text = "📷 扫码连接"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#2563EB", 12)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener { startActivity(android.content.Intent(this@MainActivity, ScanPairActivity::class.java)) }
+        }
+        topBar.addView(dot); topBar.addView(brand); topBar.addView(scanChip); topBar.addView(ipChip)
         root.addView(topBar)
 
         EdgeFlowConnectionService.onStatusChanged = { connected, pcName, _, tier ->
@@ -125,7 +137,7 @@ class MainActivity : AppCompatActivity() {
                     statusLine.text = "EdgeLink/3 端到端加密已连接：$pcName · 光标等级 $tier"
                 } else {
                     dot.background = pillBg("#F59E0B", 10)
-                    statusLine.text = "等待电脑连接 · 新电脑需双端输入验证码 ($tier)"
+                    statusLine.text = "等待电脑连接 · 新电脑请点右上角「扫码连接」 ($tier)"
                 }
             }
         }

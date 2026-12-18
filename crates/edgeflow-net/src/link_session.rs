@@ -10,6 +10,10 @@
 //!    and the peer's device info, the user types the code shown on the phone, and
 //!    [`PendingPairing::confirm`] completes only when that code is right **and** the phone user
 //!    confirmed as well.
+//! 4. Scan-to-pair ([`HandshakeOptions::scan_token`], see `edgeflow_protocol::scan_pair`): the
+//!    phone proves it scanned the PC's QR code instead of the PC user typing the phone's code;
+//!    [`PendingPairing::peer_state`] becomes [`PEER_SCANNED`] and the PC user only confirms with
+//!    [`PendingPairing::confirm_scanned`].
 
 use std::io::{self, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -38,6 +42,20 @@ pub const PEER_PENDING: u8 = 0;
 pub const PEER_CONFIRMED: u8 = 1;
 pub const PEER_REJECTED: u8 = 2;
 pub const PEER_GONE: u8 = 3;
+/// The phone proved it scanned this PC's QR code (scan-to-pair); waiting for the PC user.
+pub const PEER_SCANNED: u8 = 4;
+
+/// Options for [`connect_and_handshake_with`].
+#[derive(Debug, Clone, Default)]
+pub struct HandshakeOptions {
+    /// Force the pairing prompt even for already trusted phones.
+    pub always_verify: bool,
+    /// Token of the scan-to-pair QR code currently shown on this PC. When set, the PC announces
+    /// scan mode: phones that did not scan it decline silently instead of prompting their user.
+    pub scan_token: Option<[u8; 16]>,
+    /// Ask the phone to use acoustic code exchange during the pairing prompt.
+    pub acoustic: bool,
+}
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -51,6 +69,8 @@ struct PcHello<'a> {
     device_id: String,
     static_pub: String,
     commit: String,
+    scan: bool,
+    acoustic: bool,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +172,7 @@ pub struct PendingPairing {
     pub peer_state: Arc<AtomicU8>,
     expected_peer_code: String,
     attempts_left: u32,
+    scan_mode: bool,
     stream: TcpStream,
     sealer: TcpSealer,
     secrets: Box<SessionSecrets>,
@@ -176,6 +197,24 @@ impl PendingPairing {
             return Err(PairError::WrongCode(self, left));
         }
 
+        self.send_confirm_and_wait()
+    }
+
+    /// True if this is a scan-to-pair attempt (the PC announced scan mode).
+    pub fn is_scan_mode(&self) -> bool {
+        self.scan_mode
+    }
+
+    /// Completes a scan-to-pair: allowed only after the phone proved it scanned the QR code
+    /// ([`PEER_SCANNED`]); the PC user has checked the device details and clicked confirm.
+    pub fn confirm_scanned(self) -> Result<SecureSession, PairError> {
+        if !self.scan_mode || self.peer_state.load(Ordering::Acquire) != PEER_SCANNED {
+            return Err(PairError::WrongCode(self, MAX_CODE_ATTEMPTS));
+        }
+        self.send_confirm_and_wait()
+    }
+
+    fn send_confirm_and_wait(mut self) -> Result<SecureSession, PairError> {
         let mac = confirm_mac(&self.secrets.confirm_pc, &self.secrets.th, "paired");
         if let Err(e) = self.sealer.write_frame(&mut self.stream, MSG_PAIR_CONFIRM, &mac) {
             return Err(PairError::Failed(format!("发送确认失败: {e}")));
@@ -238,6 +277,17 @@ pub fn connect_and_handshake(
     trust: &TrustStore,
     always_verify: bool,
 ) -> io::Result<HandshakeOutcome> {
+    connect_and_handshake_with(addr, local_name, trust, &HandshakeOptions { always_verify, ..Default::default() })
+}
+
+/// [`connect_and_handshake`] with all options.
+pub fn connect_and_handshake_with(
+    addr: SocketAddr,
+    local_name: &str,
+    trust: &TrustStore,
+    opts: &HandshakeOptions,
+) -> io::Result<HandshakeOutcome> {
+    let always_verify = opts.always_verify;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -252,6 +302,8 @@ pub fn connect_and_handshake(
         device_id: identity.device_id(),
         static_pub: bytes_to_hex(&identity.public()),
         commit: bytes_to_hex(&eph.commitment()),
+        scan: opts.scan_token.is_some(),
+        acoustic: opts.acoustic,
     })
     .map_err(io::Error::other)?;
     write_handshake_msg(&mut stream, MSG_HELLO, &pc_hello)?;
@@ -330,10 +382,21 @@ pub fn connect_and_handshake(
         let state = peer_state.clone();
         let confirm_key = secrets.confirm_phone;
         let th_copy = th;
+        let scan_purpose = opts.scan_token.as_ref().map(edgeflow_protocol::scan_pair::scan_purpose);
         thread::spawn(move || {
             let result = opener.read_frame(&mut watch_stream);
             let decision = match result {
-                Ok((MSG_PAIR_CONFIRM, mac)) if verify_confirm_mac(&confirm_key, &th_copy, "paired", &mac) => {
+                // Scan mode: the phone's confirmation must carry the QR token; a plain "paired"
+                // confirmation is not enough because the PC user types no code in this mode.
+                Ok((MSG_PAIR_CONFIRM, mac))
+                    if scan_purpose.as_deref().is_some_and(|p| verify_confirm_mac(&confirm_key, &th_copy, p, &mac)) =>
+                {
+                    state.store(PEER_SCANNED, Ordering::Release);
+                    Ok((MSG_PAIR_CONFIRM, mac, opener))
+                }
+                Ok((MSG_PAIR_CONFIRM, mac))
+                    if scan_purpose.is_none() && verify_confirm_mac(&confirm_key, &th_copy, "paired", &mac) =>
+                {
                     state.store(PEER_CONFIRMED, Ordering::Release);
                     Ok((MSG_PAIR_CONFIRM, mac, opener))
                 }
@@ -358,6 +421,7 @@ pub fn connect_and_handshake(
         local_code: secrets.code_pc.clone(),
         expected_peer_code: secrets.code_phone.clone(),
         attempts_left: MAX_CODE_ATTEMPTS,
+        scan_mode: opts.scan_token.is_some(),
         info,
         peer_state,
         stream,
@@ -380,6 +444,8 @@ pub(crate) mod tests {
     enum PhoneUser {
         TypesCodeAndConfirms,
         Rejects,
+        /// Scanned a QR ticket: (key hash, token).
+        Scanned([u8; 16], [u8; 16]),
     }
 
     struct PhoneResult {
@@ -443,9 +509,31 @@ pub(crate) mod tests {
             return PhoneResult { displayed_code: None, session: Some((sealer, opener)) };
         }
 
+        if v["scan"].as_bool() == Some(true) {
+            // Scan mode: only a phone holding a ticket for this exact PC key answers; any other
+            // phone declines without prompting its user.
+            let PhoneUser::Scanned(kh, token) = user else {
+                sealer.write_frame(&mut s, MSG_PAIR_REJECT, &[]).unwrap();
+                return PhoneResult { displayed_code: None, session: None };
+            };
+            if kh != edgeflow_protocol::scan_pair::key_hash(&pc_static) {
+                sealer.write_frame(&mut s, MSG_PAIR_REJECT, &[]).unwrap();
+                return PhoneResult { displayed_code: None, session: None };
+            }
+            let purpose = edgeflow_protocol::scan_pair::scan_purpose(&token);
+            sealer.write_frame(&mut s, MSG_PAIR_CONFIRM, &confirm_mac(&secrets.confirm_phone, &th, &purpose)).unwrap();
+            return match opener.read_frame(&mut s) {
+                Ok((MSG_PAIR_CONFIRM, mac)) if verify_confirm_mac(&secrets.confirm_pc, &th, "paired", &mac) => {
+                    PhoneResult { displayed_code: None, session: Some((sealer, opener)) }
+                }
+                _ => PhoneResult { displayed_code: None, session: None },
+            };
+        }
+
         code_tx.send(secrets.code_phone.clone()).unwrap();
         let typed = pc_code_rx.recv().unwrap();
         match user {
+            PhoneUser::Scanned(..) => unreachable!("scan tickets are only used in scan mode"),
             PhoneUser::Rejects => {
                 sealer.write_frame(&mut s, MSG_PAIR_REJECT, &[]).unwrap();
                 PhoneResult { displayed_code: Some(secrets.code_phone.clone()), session: None }
@@ -643,6 +731,86 @@ pub(crate) mod tests {
         if real_phone_code != mitm_code {
             assert!(matches!(pending.confirm(&real_phone_code), Err(PairError::WrongCode(..))));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn scan_opts(token: [u8; 16]) -> HandshakeOptions {
+        HandshakeOptions { scan_token: Some(token), ..Default::default() }
+    }
+
+    fn wait_state(p: &PendingPairing, want: u8) {
+        for _ in 0..200 {
+            if p.peer_state.load(Ordering::Acquire) == want {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("peer state {} != {want}", p.peer_state.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn scan_to_pair_needs_only_the_pc_click() {
+        let (store, dir) = temp_store();
+        let token = edgeflow_protocol::secure::random_bytes::<16>();
+        let kh = edgeflow_protocol::scan_pair::key_hash(&store.identity().public());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (code_tx, _c) = mpsc::channel();
+        let (_p, pc_code_rx) = mpsc::channel();
+        let phone = thread::spawn(move || {
+            phone_side(listener, StaticIdentity::generate(), None, PhoneUser::Scanned(kh, token), code_tx, pc_code_rx)
+        });
+        let pending = match connect_and_handshake_with(addr, "TestPC", &store, &scan_opts(token)).unwrap() {
+            HandshakeOutcome::NeedsPairing(p) => p,
+            _ => panic!("unknown phone must pair"),
+        };
+        assert!(pending.is_scan_mode());
+        wait_state(&pending, PEER_SCANNED);
+        let session = pending.confirm_scanned().ok().expect("scan pairing must complete");
+        assert!(session.newly_paired);
+        assert!(phone.join().unwrap().session.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_with_wrong_token_or_without_ticket_is_refused() {
+        let (store, dir) = temp_store();
+        let token = edgeflow_protocol::secure::random_bytes::<16>();
+        let kh = edgeflow_protocol::scan_pair::key_hash(&store.identity().public());
+
+        // Phone holds a different token (e.g. an old QR code).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (code_tx, _c) = mpsc::channel();
+        let (_p, pc_code_rx) = mpsc::channel();
+        let wrong = [0x55u8; 16];
+        let phone = thread::spawn(move || {
+            phone_side(listener, StaticIdentity::generate(), None, PhoneUser::Scanned(kh, wrong), code_tx, pc_code_rx)
+        });
+        let pending = match connect_and_handshake_with(addr, "TestPC", &store, &scan_opts(token)).unwrap() {
+            HandshakeOutcome::NeedsPairing(p) => p,
+            _ => panic!(),
+        };
+        wait_state(&pending, PEER_GONE);
+        assert!(matches!(pending.confirm_scanned(), Err(PairError::WrongCode(..))));
+        drop(phone);
+
+        // A phone that did not scan anything declines silently.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (code_tx, code_rx) = mpsc::channel::<String>();
+        let (_p, pc_code_rx) = mpsc::channel();
+        let phone = thread::spawn(move || {
+            phone_side(listener, StaticIdentity::generate(), None, PhoneUser::TypesCodeAndConfirms, code_tx, pc_code_rx)
+        });
+        let pending = match connect_and_handshake_with(addr, "TestPC", &store, &scan_opts(token)).unwrap() {
+            HandshakeOutcome::NeedsPairing(p) => p,
+            _ => panic!(),
+        };
+        wait_state(&pending, PEER_REJECTED);
+        let res = phone.join().unwrap();
+        assert!(res.session.is_none() && res.displayed_code.is_none());
+        assert!(code_rx.try_recv().is_err(), "no prompt on a phone that did not scan");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

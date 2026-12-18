@@ -107,14 +107,18 @@ class PairingActivity : AppCompatActivity() {
             letterSpacing = 0.12f
         })
         // Play our own code in the phone -> PC band; the PC microphone fills it in on its side.
-        val playing = player.start(p.localCode)
-        root.addView(
-            text(
-                if (playing) "🔊 正在用近超声波向电脑播放此码；电脑未自动填入时请调高媒体音量或手动输入"
-                else "无法播放声波，请在电脑上手动输入此码",
-                12f, "#64748B", top = 2
-            ).apply { gravity = Gravity.CENTER }
-        )
+        // Only when the PC asked for it (off by default): it is audible to some people and
+        // useless with headphones, so it must never start by surprise.
+        if (p.acoustic) {
+            val playing = player.start(p.localCode)
+            root.addView(
+                text(
+                    if (playing) "🔊 正在用近超声波向电脑播放此码；电脑未自动填入时请手动输入"
+                    else "无法播放声波，请在电脑上手动输入此码",
+                    12f, "#64748B", top = 2
+                ).apply { gravity = Gravity.CENTER }
+            )
+        }
 
         root.addView(text("请输入电脑屏幕上显示的 6 位验证码", 13f, "#94A3B8", top = 18))
         input = EditText(this).apply {
@@ -171,7 +175,7 @@ class PairingActivity : AppCompatActivity() {
             }
         })
         ui.post(tick)
-        startAcoustic()
+        if (p.acoustic) startAcoustic()
     }
 
     /** Near-ultrasonic code from the PC speakers: fills the box; the user still has to confirm. */

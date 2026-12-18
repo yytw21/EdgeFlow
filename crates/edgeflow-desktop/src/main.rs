@@ -253,6 +253,8 @@ struct AppState {
     left_session: Option<edgelink_pc::SlotSessionHandle>,
     right_session: Option<edgelink_pc::SlotSessionHandle>,
     qr_overlay: Option<(String, String)>,
+    /// Extra line under the QR code (scan-to-pair instructions).
+    qr_hint: String,
     audio_ring: Arc<AudioClockRing>,
     pocketfs_path: Option<std::path::PathBuf>,
     center_stage_on: bool,
@@ -720,7 +722,7 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
             // Connection Methods Row 2 on Home Tab
             for (rc, lbl, tcol, bcol, brd) in [
                 (RC_T0_QR_L2, "无线扫码激活 L2", rgb(34, 72, 146), rgb(24, 52, 108), rgb(96, 165, 250)),
-                (RC_T0_HOTSPOT, "热点直连二维码", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
+                (RC_T0_HOTSPOT, "扫码连接手机", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
             ] {
                 let hov = rc.contains(hx, hy);
                 draw_grad_card(mem_dc, S(rc), R(11), if hov { brd } else { tcol }, bcol, brd, if hov { 240 } else { 170 }, 1.1);
@@ -843,7 +845,7 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
             for (rc, lbl, tcol, bcol, brd) in [
                 (RC_T3_TRAY, "最小化到系统托盘", rgb(28, 35, 50), rgb(20, 25, 37), rgb(64, 80, 110)),
                 (RC_T3_QR_L2, "无线扫码激活 L2", rgb(44, 112, 242), rgb(29, 78, 216), rgb(96, 165, 250)),
-                (RC_T3_HOTSPOT, "热点直连二维码", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
+                (RC_T3_HOTSPOT, "扫码连接手机", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
             ] {
                 draw_grad_card(mem_dc, S(rc), R(12), tcol, bcol, brd, 190, 1.0);
                 SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
@@ -885,6 +887,13 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
                 }
             }
             DeleteObject(black_br);
+        }
+        let hint = APP.get().map(|a| lock(a).qr_hint.clone()).unwrap_or_default();
+        if !hint.is_empty() {
+            SelectObject(mem_dc, f_sub);
+            SetTextColor(mem_dc, rgb(168, 182, 206));
+            let mut rh = S(RECT { left: modal.left + 16, top: 350, right: modal.right - 16, bottom: 388 });
+            DrawTextW(mem_dc, to_wide(&hint).as_ptr(), -1, &mut rh, 0x0001 | 0x0010);
         }
         draw_grad_card(mem_dc, S(RC_QR_CLOSE), R(10), rgb(44, 54, 78), rgb(32, 40, 58), rgb(96, 115, 150), 190, 1.0);
         SelectObject(mem_dc, f_btn); SetTextColor(mem_dc, rgb(255, 255, 255));
@@ -956,7 +965,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
             if let Some(a) = APP.get() {
                 if a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay.is_some() {
                     if RC_QR_CLOSE.contains(x, y) {
-                        a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = None;
+                        close_qr_overlay();
                         InvalidateRect(hwnd, null_mut(), 0);
                     }
                     return 0;
@@ -989,17 +998,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
                             InvalidateRect(hwnd, null_mut(), 0);
                         } else if RC_T0_HOTSPOT.contains(x, y) {
-                            let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow".to_string());
-                            let qr_payload = format!("WIFI:T:WPA;S:{}-Hotspot;P:edgeflow2026;;", pc_name);
-                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
-                            thread::spawn(|| {
-                                let _ = Command::new("powershell")
-                                    .args(["-NoProfile", "-Command", "$cp=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); if($cp){$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($cp); $null=$tm.StartTetheringAsync()}"])
-                                    .creation_flags(CREATE_NO_WINDOW)
-                                    .output();
-                            });
-                            InvalidateRect(hwnd, null_mut(), 0);
-                            set_toast("已尝试拉起 Windows 移动热点并生成直连二维码");
+                            start_scan_ui();
                         } else if RC_T0_POCKETFS.contains(x, y) {
                             let p_opt = a.lock().unwrap_or_else(PoisonError::into_inner).pocketfs_path.clone();
                             if let Some(p) = p_opt {
@@ -1065,17 +1064,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
                             InvalidateRect(hwnd, null_mut(), 0);
                         } else if RC_T3_HOTSPOT.contains(x, y) {
-                            let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow".to_string());
-                            let qr_payload = format!("WIFI:T:WPA;S:{}-Hotspot;P:edgeflow2026;;", pc_name);
-                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("Windows 移动热点直连二维码".to_string(), qr_payload));
-                            thread::spawn(|| {
-                                let _ = Command::new("powershell")
-                                    .args(["-NoProfile", "-Command", "$cp=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); if($cp){$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($cp); $null=$tm.StartTetheringAsync()}"])
-                                    .creation_flags(CREATE_NO_WINDOW)
-                                    .output();
-                            });
-                            InvalidateRect(hwnd, null_mut(), 0);
-                            set_toast("已尝试拉起 Windows 移动热点并生成直连二维码");
+                            start_scan_ui();
                         } else if RC_T3_POCKETFS.contains(x, y) {
                             let p_opt = a.lock().unwrap_or_else(PoisonError::into_inner).pocketfs_path.clone();
                             if let Some(p) = p_opt {
@@ -1103,6 +1092,10 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
         }
         _ => DefWindowProcW(hwnd, msg, _wp, lp),
     }
+}
+
+fn json_q(s: &str) -> String {
+    format!("\"{}\"", json_escape(s))
 }
 
 fn json_escape(s: &str) -> String {
@@ -1160,6 +1153,57 @@ fn selection_summary(g: &AppState) -> String {
         (false, true) => format!("当前优先设备：右侧 ({})", g.right_name),
         (false, false) => "未选中设备".to_string(),
     }
+}
+
+const SCAN_QR_TITLE: &str = "用手机 EdgeFlow 扫码连接";
+
+/// Shows the scan-to-pair QR code (reading the hotspot takes a moment, so off the UI thread).
+fn start_scan_ui() {
+    set_toast("正在生成扫码连接二维码…");
+    thread::spawn(|| {
+        let Some(a) = APP.get() else { return };
+        let ring = lock(a).audio_ring.clone();
+        let qr = edgelink_pc::start_scan_pairing(ring);
+        {
+            let mut g = lock(a);
+            g.qr_overlay = Some((SCAN_QR_TITLE.to_string(), qr.payload));
+            g.qr_hint = qr.hint.clone();
+        }
+        set_toast(&qr.hint);
+    });
+}
+
+/// Closes the QR overlay; a scan-to-pair code is withdrawn at the same time.
+fn close_qr_overlay() {
+    let Some(a) = APP.get() else { return };
+    let was_scan = {
+        let mut g = lock(a);
+        let was = g.qr_overlay.as_ref().is_some_and(|(t, _)| t == SCAN_QR_TITLE);
+        g.qr_overlay = None;
+        g.qr_hint.clear();
+        was
+    };
+    if was_scan {
+        edgelink_pc::cancel_scan_pairing();
+    }
+    set_toast("已关闭二维码");
+}
+
+/// The QR overlay for the web UI: title, hint and an SVG of the code.
+fn qr_json(g: &AppState) -> String {
+    let Some((title, payload)) = &g.qr_overlay else { return "null".into() };
+    let Some(m) = qr::encode_qr(payload) else { return "null".into() };
+    let n = m.size + 8;
+    let mut svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {n} {n}' shape-rendering='crispEdges'><rect width='{n}' height='{n}' fill='#fff'/><path fill='#0f1219' d='");
+    for y in 0..m.size {
+        for x in 0..m.size {
+            if m.get(x, y) {
+                svg.push_str(&format!("M{} {}h1v1h-1z", x + 4, y + 4));
+            }
+        }
+    }
+    svg.push_str("'/></svg>");
+    format!("{{\"title\":{},\"hint\":{},\"svg\":{}}}", json_q(title), json_q(&g.qr_hint), json_q(&svg))
 }
 
 /// Swaps the two sides: everything that describes "the phone on the left/right" moves together,
@@ -1240,7 +1284,7 @@ fn build_state_json() -> String {
     let primary = if g.left_selected && g.right_selected { "both" } else if g.right_selected { "right" } else { "left" };
     let notifs_json: Vec<String> = g.notifications.iter().map(|n| format!("\"{}\"", json_escape(n))).collect();
     format!(
-        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"lat\":[{},{}],\"notifs\":[{}]}}",
+        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"lat\":[{},{}],\"qr\":{},\"notifs\":[{}]}}",
         g.left_session.as_ref().is_some_and(|s| s.is_alive()),
         json_escape(&g.left_name),
         g.left_rtt_ms,
@@ -1265,6 +1309,7 @@ fn build_state_json() -> String {
         json_escape(&edgelink_pc::local_fingerprint()),
         latency_json(0),
         latency_json(1),
+        qr_json(&g),
         notifs_json.join(","),
     )
 }
@@ -1277,6 +1322,8 @@ fn handle_web_action(cmd: &str) -> String {
             set_toast(if en { "边缘穿屏已开启 · 抵住边缘轻推即可穿越" } else { "边缘穿屏已暂停" });
         }
         "sync" => silent_sync_devices(),
+        "scan_pair" => start_scan_ui(),
+        "scan_cancel" => close_qr_overlay(),
         "swap" => {
             swap_sides(&mut lock(a));
             set_toast("已互换左右两侧手机位置");
@@ -1391,6 +1438,7 @@ fn main() {
         left_tier: "L0".to_string(), right_tier: "L0".to_string(),
         left_session: None, right_session: None,
         qr_overlay: None,
+        qr_hint: String::new(),
         audio_ring: left_ring.clone(), pocketfs_path,
         center_stage_on: true,
         phone_to_pc_audio: Arc::new(AtomicBool::new(saved_cfg.phone_to_pc_audio)),

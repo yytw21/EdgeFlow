@@ -29,7 +29,7 @@ impl Default for EdgeFlowConfig {
             phone_to_pc_audio: true,
             pc_to_phone_audio: false,
             always_verify: false,
-            acoustic_pairing: true,
+            acoustic_pairing: false,
         }
     }
 }

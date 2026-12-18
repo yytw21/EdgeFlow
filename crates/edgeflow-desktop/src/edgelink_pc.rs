@@ -21,7 +21,9 @@ use edgeflow_media_pc::audio::{AudioClockRing, AudioSink};
 use edgeflow_media_pc::video::{nv12_to_bgra, nv12_to_yuy2, MfH264Decoder, VCamShmWriter};
 use edgeflow_net::bind_udp_with_vpn_bypass;
 use edgeflow_net::discovery_v2::{discover_edgelink_peers, query_mdns_service};
-use edgeflow_net::link_session::{connect_and_handshake, HandshakeOutcome, SecureSession};
+use edgeflow_net::link_session::{
+    connect_and_handshake_with, HandshakeOptions, HandshakeOutcome, SecureSession, PEER_PENDING, PEER_SCANNED,
+};
 use edgeflow_net::metrics::{mono_us, ClockSync, LatencyStats, LatencySummary};
 use edgeflow_protocol::edgelink::EDGEFLOW_UDP_PORT;
 use edgeflow_protocol::secure::{random_below, UdpSealer};
@@ -165,80 +167,253 @@ impl SlotSessionHandle {
 /// `interactive = true` (user clicked 「同步设备」 or app start) also handshakes with unknown
 /// phones and opens the pairing dialog; background reconnects only touch trusted phones.
 pub fn connect_peers(audio_ring: Arc<AudioClockRing>, interactive: bool) {
-    thread::spawn(move || {
-        if interactive {
-            set_toast("正在发现局域网内的 EdgeFlow 手机...");
-        }
-        let known_ips = lock(trust()).known_ips();
-        let peers = discover_edgelink_peers(&known_ips, Duration::from_millis(650));
-        if peers.is_empty() {
-            if interactive {
-                set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点；OPPO/vivo/小米等系统需在手机「应用信息 → 耗电管理」中允许 EdgeFlow 后台运行");
-            }
-            return;
-        }
-        let always_verify = APP.get().map(|a| lock(a).always_verify).unwrap_or(false);
-        let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow-PC".to_string());
+    thread::spawn(move || connect_peers_blocking(audio_ring, if interactive { Mode::Interactive } else { Mode::Background }));
+}
 
-        for peer in peers {
-            let device_id = peer.reply.device_id.clone();
-            let trusted = lock(trust()).find_by_device_id(&device_id).is_some();
-            if !interactive && !trusted {
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Trusted phones only, no toasts.
+    Background,
+    /// User asked: unknown phones get the pairing dialog.
+    Interactive,
+    /// A scan-to-pair QR code is on screen: unknown phones are asked whether they scanned it;
+    /// those that did not decline silently and are skipped until the code changes.
+    ScanPoll,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scan-to-pair (see `edgeflow_protocol::scan_pair`)
+// ---------------------------------------------------------------------------------------------
+
+/// How long a scan-to-pair QR code stays valid.
+const SCAN_TTL: Duration = Duration::from_secs(300);
+
+struct ActiveScan {
+    token: [u8; 16],
+    expires: Instant,
+    /// Phones that answered "I did not scan this code".
+    declined: HashSet<String>,
+}
+
+fn scan_state() -> &'static Mutex<Option<ActiveScan>> {
+    static S: OnceLock<Mutex<Option<ActiveScan>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
+}
+
+fn active_scan_token() -> Option<[u8; 16]> {
+    let mut g = lock(scan_state());
+    if g.as_ref().is_some_and(|a| Instant::now() >= a.expires) {
+        *g = None;
+    }
+    g.as_ref().map(|a| a.token)
+}
+
+/// What the QR code shown on the PC contains, plus a line for the user.
+pub struct ScanQr {
+    pub payload: String,
+    pub hint: String,
+}
+
+/// Starts scan-to-pair: makes a fresh single-use token, reads (and if needed starts) the Windows
+/// mobile hotspot, and keeps looking for the phone that scans the code until it pairs, the code
+/// expires, or [`cancel_scan_pairing`] is called.
+pub fn start_scan_pairing(audio_ring: Arc<AudioClockRing>) -> ScanQr {
+    let token = edgeflow_protocol::secure::random_bytes::<16>();
+    let key_hash = edgeflow_protocol::scan_pair::key_hash(&lock(trust()).identity().public());
+    let hotspot = windows_hotspot();
+    let mut ticket = edgeflow_protocol::scan_pair::ScanTicket {
+        key_hash,
+        token,
+        ssid: hotspot.as_ref().map(|h| h.0.clone()),
+        passphrase: hotspot.as_ref().map(|h| h.1.clone()),
+    };
+    let mut hint = match &hotspot {
+        Some((ssid, _)) => format!("打开手机 EdgeFlow →「扫码连接电脑」。手机会自动连接热点「{ssid}」并完成配对，5 分钟内有效。"),
+        None => "打开手机 EdgeFlow →「扫码连接电脑」，5 分钟内有效。手机需和电脑在同一网络（未检测到可用的电脑热点）。".into(),
+    };
+    // The built-in QR encoder holds 106 bytes; very long hotspot names/passwords do not fit.
+    if ticket.encode().len() > 106 {
+        ticket.ssid = None;
+        ticket.passphrase = None;
+        hint = "热点名称或密码过长无法放入二维码，请先让手机连上电脑热点，再用 EdgeFlow 扫码。".into();
+    }
+    *lock(scan_state()) = Some(ActiveScan { token, expires: Instant::now() + SCAN_TTL, declined: HashSet::new() });
+
+    thread::spawn(move || {
+        while active_scan_token() == Some(token) {
+            connect_peers_blocking(audio_ring.clone(), Mode::ScanPoll);
+            thread::sleep(Duration::from_millis(1500));
+        }
+        // Expired (not withdrawn or used): take the dead code off the screen.
+        if lock(scan_state()).is_none() {
+            if let Some(a) = APP.get() {
+                let mut g = lock(a);
+                if g.qr_overlay.as_ref().is_some_and(|(_, p)| p.starts_with(edgeflow_protocol::scan_pair::PREFIX)) {
+                    g.qr_overlay = None;
+                    g.qr_hint.clear();
+                    drop(g);
+                    set_toast("扫码连接二维码已过期，如需连接请重新生成");
+                }
+            }
+        }
+    });
+    ScanQr { payload: ticket.encode(), hint }
+}
+
+/// Withdraws the QR code currently on screen (it can no longer be used).
+pub fn cancel_scan_pairing() {
+    *lock(scan_state()) = None;
+}
+
+fn scan_finished(token: [u8; 16]) {
+    let mut g = lock(scan_state());
+    if g.as_ref().is_some_and(|a| a.token == token) {
+        *g = None;
+    }
+    drop(g);
+    if let Some(a) = APP.get() {
+        lock(a).qr_overlay = None;
+    }
+}
+
+/// SSID and passphrase of the Windows mobile hotspot, starting it if it is off. None if the PC
+/// has no hotspot capability (e.g. no Wi-Fi adapter or no shareable connection).
+fn windows_hotspot() -> Option<(String, String)> {
+    const PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$cp=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile()
+if(-not $cp){exit 1}
+$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($cp)
+$c=$tm.GetCurrentAccessPointConfiguration()
+if($tm.TetheringOperationalState -ne 'On'){$null=$tm.StartTetheringAsync()}
+Write-Output $c.Ssid
+Write-Output $c.Passphrase"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", PS])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let ssid = lines.next()?.to_string();
+    let pass = lines.next()?.to_string();
+    (ssid.len() <= 32 && (8..=63).contains(&pass.len())).then_some((ssid, pass))
+}
+
+fn connect_peers_blocking(audio_ring: Arc<AudioClockRing>, mode: Mode) {
+    let interactive = mode == Mode::Interactive;
+    let (always_verify, acoustic) =
+        APP.get().map(|a| { let g = lock(a); (g.always_verify, g.acoustic_pairing) }).unwrap_or((false, false));
+    // With "always verify" every connection needs the users, so silent reconnects would only
+    // flash pairing prompts on the phones.
+    if mode == Mode::Background && always_verify {
+        return;
+    }
+    if interactive {
+        set_toast("正在发现局域网内的 EdgeFlow 手机...");
+    }
+    let known_ips = lock(trust()).known_ips();
+    let peers = discover_edgelink_peers(&known_ips, Duration::from_millis(650));
+    if peers.is_empty() {
+        if interactive {
+            set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点；OPPO/vivo/小米等系统需在手机「应用信息 → 耗电管理」中允许 EdgeFlow 后台运行");
+        }
+        return;
+    }
+    let scan_token = active_scan_token();
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "EdgeFlow-PC".to_string());
+
+    for peer in peers {
+        let device_id = peer.reply.device_id.clone();
+        let trusted = lock(trust()).find_by_device_id(&device_id).is_some();
+        if mode == Mode::Background && !trusted {
+            continue;
+        }
+        if mode == Mode::ScanPoll && !trusted {
+            let declined = lock(scan_state()).as_ref().is_some_and(|a| a.declined.contains(&device_id));
+            if declined {
                 continue;
             }
-            if slot_of_live_device(&device_id).is_some() {
-                continue;
-            }
-            if !lock(in_flight()).insert(device_id.clone()) {
-                continue;
-            }
-            let ring = audio_ring.clone();
-            let pc_name = pc_name.clone();
-            thread::spawn(move || {
-                let addr = SocketAddr::new(IpAddr::V4(peer.ip), peer.reply.edgeflow_ctrl_port);
-                let result = {
-                    let store = lock(trust());
-                    // The store lock is held only for the handshake's key operations, not the
-                    // pairing dialog below.
-                    connect_and_handshake(addr, &pc_name, &store, always_verify)
-                };
-                match result {
-                    Ok(HandshakeOutcome::Established(session)) => {
+        }
+        if slot_of_live_device(&device_id).is_some() {
+            continue;
+        }
+        if !lock(in_flight()).insert(device_id.clone()) {
+            continue;
+        }
+        let ring = audio_ring.clone();
+        let pc_name = pc_name.clone();
+        let opts = HandshakeOptions { always_verify, scan_token, acoustic };
+        thread::spawn(move || {
+            let addr = SocketAddr::new(IpAddr::V4(peer.ip), peer.reply.edgeflow_ctrl_port);
+            let result = {
+                let store = lock(trust());
+                // The store lock is held only for the handshake's key operations, not the
+                // pairing dialog below.
+                connect_and_handshake_with(addr, &pc_name, &store, &opts)
+            };
+            match result {
+                Ok(HandshakeOutcome::Established(session)) => {
+                    lock(in_flight()).remove(&device_id);
+                    on_session_ready(session, ring);
+                }
+                Ok(HandshakeOutcome::NeedsPairing(pending)) => {
+                    if mode == Mode::Background {
+                        pending.reject();
                         lock(in_flight()).remove(&device_id);
-                        on_session_ready(session, ring);
+                        return;
                     }
-                    Ok(HandshakeOutcome::NeedsPairing(pending)) => {
-                        if !interactive {
+                    if pending.is_scan_mode() {
+                        // Only the phone that scanned the code proves it; the others say no
+                        // without bothering their users. Do not prompt the PC user for them.
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while pending.peer_state.load(Ordering::Acquire) == PEER_PENDING && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                        if pending.peer_state.load(Ordering::Acquire) != PEER_SCANNED {
+                            if let Some(a) = lock(scan_state()).as_mut() {
+                                a.declined.insert(device_id.clone());
+                            }
                             pending.reject();
                             lock(in_flight()).remove(&device_id);
                             return;
                         }
+                        set_toast(&format!("「{}」已扫码 · 请在弹窗中确认设备", pending.info.name));
+                    } else {
                         set_toast(&format!(
                             "设备「{}」请求连接 · 请在弹窗与手机上互相输入验证码",
                             pending.info.name
                         ));
-                        let id = device_id.clone();
-                        pair_dialog::show(
-                            pending,
-                            Box::new(move |res| {
-                                lock(in_flight()).remove(&id);
-                                match res {
-                                    Ok(session) => on_session_ready(session, ring),
-                                    Err(msg) => set_toast(&format!("配对未完成：{msg}")),
-                                }
-                            }),
-                        );
                     }
-                    Err(e) => {
-                        lock(in_flight()).remove(&device_id);
-                        if interactive {
-                            set_toast(&format!("连接 {} 失败：{}", peer.reply.name, e));
-                        }
+                    let id = device_id.clone();
+                    let scanned_token = if pending.is_scan_mode() { scan_token } else { None };
+                    pair_dialog::show(
+                        pending,
+                        Box::new(move |res| {
+                            lock(in_flight()).remove(&id);
+                            match res {
+                                Ok(session) => {
+                                    if let Some(t) = scanned_token {
+                                        scan_finished(t);
+                                    }
+                                    on_session_ready(session, ring)
+                                }
+                                Err(msg) => set_toast(&format!("配对未完成：{msg}")),
+                            }
+                        }),
+                    );
+                }
+                Err(e) => {
+                    lock(in_flight()).remove(&device_id);
+                    if interactive {
+                        set_toast(&format!("连接 {} 失败：{}", peer.reply.name, e));
                     }
                 }
-            });
-        }
-    });
+            }
+        });
+    }
 }
 
 /// Keeps trusted phones connected: re-runs discovery whenever a remembered slot is empty.

@@ -132,6 +132,8 @@ struct DlgState {
     sound: Option<u64>,
     /// Microphone listener for the phone's code (stopped when the dialog closes).
     mic_stop: Option<Arc<AtomicBool>>,
+    /// Scan-to-pair: the phone proved it scanned this PC's QR code; no code to type.
+    scan: bool,
 }
 
 fn set_text(h: Hwnd, s: &str) {
@@ -222,24 +224,41 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
         info.name, info.device_id, info.fingerprint, info.ip, info.hid_tier
     );
     child("STATIC", &details, 0, 20, 40, 400, 110, 0, font);
-    child("STATIC", "① 请在手机上输入本机验证码：", 0, 20, 158, 400, 22, 0, font_bold);
-    child("STATIC", &group_code(&pending.local_code), SS_CENTER, 20, 182, 400, 52, 0, font_code);
-    let acoustic = crate::APP.get().map(|a| crate::lock(a).acoustic_pairing).unwrap_or(true);
+    let scan = pending.is_scan_mode();
+    if scan {
+        child("STATIC", "📷 这台手机已扫描本机二维码，并通过了密钥验证。", 0, 20, 170, 400, 24, 0, font_bold);
+        child(
+            "STATIC",
+            "请核对上方的设备名称和指纹，确认是你自己的手机后点击「确认设备」。如果不是你刚刚扫码的手机，请点「拒绝」。",
+            0, 20, 204, 400, 70, 0, font,
+        );
+    } else {
+        child("STATIC", "① 请在手机上输入本机验证码：", 0, 20, 158, 400, 22, 0, font_bold);
+        child("STATIC", &group_code(&pending.local_code), SS_CENTER, 20, 182, 400, 52, 0, font_code);
+    }
+    let acoustic = !scan && crate::APP.get().map(|a| crate::lock(a).acoustic_pairing).unwrap_or(false);
     let sound = if acoustic { crate::acoustic_tx::start(&pending.local_code) } else { None };
     let sound_hint = if sound.is_some() && edgeflow_media_pc::audio::default_output_is_headphones() {
         "🎧 当前声音输出为耳机，手机听不到声波，请在手机上手动输入此码"
     } else if sound.is_some() {
         "🔊 正在用近超声波播放此码，手机靠近电脑即可自动填入"
     } else {
-        "（声波配对未开启或无可用扬声器，请手动输入）"
+        "请让手机用户输入此码（或在手机上扫码连接）"
     };
-    child("STATIC", sound_hint, SS_CENTER, 20, 236, 400, 22, 0, font);
-    child("STATIC", "② 请输入手机上显示的 6 位验证码：", 0, 20, 266, 400, 22, 0, font_bold);
+    if !scan {
+        child("STATIC", sound_hint, SS_CENTER, 20, 236, 400, 22, 0, font);
+        child("STATIC", "② 请输入手机上显示的 6 位验证码：", 0, 20, 266, 400, 22, 0, font_bold);
+    }
     let h_edit = child("EDIT", "", WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER, 120, 292, 200, 40, ID_EDIT, font_input);
     SendMessageW(h_edit, EM_LIMITTEXT, 6, 0);
+    if scan {
+        ShowWindow(h_edit, 0);
+    }
     let h_status = child(
         "STATIC",
-        if acoustic {
+        if scan {
+            "✅ 扫码验证通过，等待你确认。"
+        } else if acoustic {
             "🎤 正在聆听手机播放的声波验证码，也可手动输入。两端都确认后才会建立连接。"
         } else {
             "两端都输入正确验证码并确认后才会建立连接。"
@@ -271,13 +290,14 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
         last_peer: 0,
         sound,
         mic_stop,
+        scan,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
     SetTimer(hwnd, 1, 300, null_mut());
     ShowWindow(hwnd, 5);
     SetForegroundWindow(hwnd);
-    SetFocus(h_edit);
+    SetFocus(if scan { h_ok } else { h_edit });
     MessageBeep(0x40);
 
     let mut msg: MSG = std::mem::zeroed();
@@ -330,7 +350,8 @@ unsafe fn on_confirm(hwnd: Hwnd, st: &mut DlgState) {
     let mut buf = [0u16; 16];
     let n = GetWindowTextW(st.h_edit, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
     let typed = String::from_utf16_lossy(&buf[..n]);
-    if typed.trim().len() != 6 {
+    let scan = st.scan;
+    if !scan && typed.trim().len() != 6 {
         set_text(st.h_status, "请输入手机上显示的完整 6 位验证码");
         MessageBeep(0x30);
         return;
@@ -338,14 +359,15 @@ unsafe fn on_confirm(hwnd: Hwnd, st: &mut DlgState) {
     let Some(pending) = st.pending.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     st.busy.store(true, Ordering::Release);
     set_controls(st, false);
-    set_text(st.h_status, "验证码正确性校验中，等待手机端确认…");
+    set_text(st.h_status, if scan { "正在完成配对…" } else { "验证码正确性校验中，等待手机端确认…" });
 
     let slot = st.pending.clone();
     let on_done = st.on_done.clone();
     let busy = st.busy.clone();
     let hwnd_u = hwnd as usize;
     thread::spawn(move || {
-        match pending.confirm(&typed) {
+        let result = if scan { pending.confirm_scanned() } else { pending.confirm(&typed) };
+        match result {
             Ok(session) => {
                 if let Some(cb) = on_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     cb(Ok(session));

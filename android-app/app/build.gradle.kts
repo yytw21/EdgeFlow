@@ -30,7 +30,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            manifestPlaceholders["scanPairExported"] = "true"
+        }
         release {
+            manifestPlaceholders["scanPairExported"] = "false"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -51,5 +55,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     // Constant-time X25519 (the platform XDH API needs API 31; minSdk is 29).
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
+    // QR decoding for scan-to-pair (core only: pure Java, no Play Services).
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
 }

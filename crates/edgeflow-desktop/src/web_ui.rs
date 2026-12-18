@@ -313,6 +313,7 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
           <span>边缘键鼠穿屏</span><div class="switch on" id="swEdge"></div>
         </div>
         <button class="btn primary" onclick="act('sync')">刷新连接设备</button>
+        <button class="btn primary" onclick="act('scan_pair')">扫码连接手机</button>
         <button class="btn" onclick="act('swap')">左右设备互换</button>
       </div>
     </div>
@@ -408,6 +409,15 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="qrModal" style="display:none;position:fixed;inset:0;background:rgba(6,9,15,.78);z-index:50;align-items:center;justify-content:center">
+      <div style="background:var(--card);border:1px solid var(--cyan);border-radius:16px;padding:22px 26px;width:340px;text-align:center">
+        <div id="qrTitle" style="font-weight:600;font-size:16px;margin-bottom:14px"></div>
+        <div id="qrSvg" style="width:240px;height:240px;margin:0 auto;background:#fff;border-radius:10px;padding:6px"></div>
+        <div id="qrHint" style="color:#a8b6ce;font-size:12.5px;line-height:1.6;margin:14px 0"></div>
+        <button class="btn" onclick="act('scan_cancel')">关闭</button>
+      </div>
+    </div>
+
     <div class="footer">
       <span id="toast">正在初始化...</span>
       <span>紧急切回 PC：连按两下 Esc</span>
@@ -470,6 +480,19 @@ async function poll() {
     document.getElementById('swPh2Pc').classList.toggle('on', s.ph2pc);
     document.getElementById('swPc2Ph').classList.toggle('on', s.pc2ph);
     document.getElementById('toast').textContent = s.toast;
+    const qm = document.getElementById('qrModal');
+    if (s.qr) {
+      if (qm.dataset.svg !== s.qr.svg) {
+        document.getElementById('qrSvg').innerHTML = s.qr.svg;
+        qm.dataset.svg = s.qr.svg;
+      }
+      document.getElementById('qrTitle').textContent = s.qr.title;
+      document.getElementById('qrHint').textContent = s.qr.hint;
+      qm.style.display = 'flex';
+    } else {
+      qm.style.display = 'none';
+      qm.dataset.svg = '';
+    }
     document.getElementById('swAlwaysVerify').classList.toggle('on', !!s.always_verify);
     document.getElementById('swAcoustic').classList.toggle('on', !!s.acoustic_pairing);
     document.getElementById('fpLine').textContent = '本机密钥指纹：' + (s.fingerprint || '-');

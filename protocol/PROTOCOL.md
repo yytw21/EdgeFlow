@@ -78,6 +78,21 @@ X25519 results that are all zero (low-order points) abort the handshake.
 3. After the user confirms, each side sends `PAIR_CONFIRM = HMAC(confirm_self, TH || "paired")`. To refuse, a side sends `PAIR_REJECT` instead.
 4. The session starts only when both PAIR_CONFIRMs have been sent and verified. Both sides then store the peer's static public key.
 
+**Scan mode** (pairing mode started from a QR code, `scan: true` in the PC HELLO; see `crates/edgeflow-protocol/src/scan_pair.rs`).
+
+1. The PC shows a QR code `EFP1;K:<key hash>;T:<token>;S:<hotspot ssid>;P:<hotspot passphrase>;;`. `K` is the first 16 bytes of SHA-256 of the PC static public key and `T` is a random 16-byte token, both unpadded base64url. `S`/`P` are optional and escaped like `WIFI:` QR codes. The token is single-use and expires after 5 minutes.
+2. The phone scans it. If the PC does not reach it within 5 s, it joins the hotspot (Android `WifiNetworkSpecifier`, local-only network, app sockets bound to it).
+3. While the code is shown, the PC handshakes with discovered phones using `scan: true`. A phone without a ticket whose `K` matches the PC static key replies `PAIR_REJECT` without prompting its user.
+4. The phone that scanned sends `PAIR_CONFIRM = HMAC(confirm_phone, TH || "scan:" || hex(token))`. The PC accepts only this form in scan mode.
+5. The PC user checks the device details and clicks 「确认设备」; the PC then sends its normal `PAIR_CONFIRM` (`"paired"`), which the phone verifies.
+
+Why this is enough:
+- `dh_ss` binds the keys to the PC static key that the phone pinned through `K`.
+- The token never crosses the network.
+- `TH` and the confirm keys differ on each leg of a relay. A man in the middle can neither impersonate the PC to the phone nor produce the phone's MAC for the PC.
+
+`acoustic: true` in the PC HELLO asks the phone to use the optional acoustic code exchange during a code-mode prompt (off by default).
+
 The commitment forces the PC to fix its ephemeral key before it sees the phone's. A man in the middle therefore gets one guess: it matches both 6-digit codes with probability 10^-6, and every failure is visible to both users.
 
 ## Encrypted TCP frames

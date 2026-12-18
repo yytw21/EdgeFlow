@@ -14,10 +14,12 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -30,6 +32,7 @@ import android.util.Log
 import android.view.WindowManager
 import com.edgeflow.app.audio_streamer.AudioPlaybackService
 import com.edgeflow.app.drop.FileDropReceiver
+import com.edgeflow.app.pairing.ScanTicket
 import com.edgeflow.app.ui.MainActivity
 import com.edgeflow.app.ui.PairingActivity
 import org.json.JSONObject
@@ -83,6 +86,8 @@ class EdgeFlowConnectionService : Service() {
 
         const val PAIRING_TIMEOUT_MS = 180_000L
         const val MAX_CODE_ATTEMPTS = 5
+        /** A scanned QR code is used for at most this long (the PC withdraws it after 5 min). */
+        const val SCAN_TICKET_TTL_MS = 300_000L
         private const val MAX_CONCURRENT_HANDSHAKES = 4
 
         const val STREAM_UDP_HELLO = 0x00
@@ -142,6 +147,38 @@ class EdgeFlowConnectionService : Service() {
 
         /** The pairing request currently waiting for this phone's user, if any. */
         fun currentPairing(): PendingPairing? = pendingPairing.get()
+
+        /** Scan-to-pair progress for the scanner screen: (message, finished, success). */
+        @Volatile
+        var onScanProgress: ((String, Boolean, Boolean) -> Unit)? = null
+
+        @Volatile private var scanTicket: ScanTicket? = null
+        @Volatile private var scanTicketExpiry = 0L
+        @Volatile private var scanPcSeen = false
+
+        /** Remembers a scanned QR code: the next scan-mode handshake from that PC uses it. */
+        fun armScanTicket(t: ScanTicket) {
+            scanTicket = t
+            scanTicketExpiry = SystemClock.elapsedRealtime() + SCAN_TICKET_TTL_MS
+            scanPcSeen = false
+        }
+
+        fun disarmScanTicket() {
+            scanTicket = null
+        }
+
+        /** True if this phone already has a live session with the PC that showed [t]. */
+        fun isConnectedTo(t: ScanTicket): Boolean {
+            val svc = instance ?: return false
+            val key = svc.activePcStatic ?: return false
+            return svc.active?.alive == true && t.matches(key)
+        }
+
+        /** True once the PC from the scanned code has reached this phone. */
+        fun scanPcSeen(): Boolean = scanPcSeen
+
+        /** Joins the PC's hotspot from the scanned code (Android asks the user once). */
+        fun joinPcHotspot(ssid: String, passphrase: String?): Boolean = instance?.joinHotspot(ssid, passphrase) ?: false
 
         fun start(context: Context) {
             val intent = Intent(context, EdgeFlowConnectionService::class.java)
@@ -204,6 +241,8 @@ class EdgeFlowConnectionService : Service() {
         val pcIp: String,
         val localCode: String,
         private val expectedPcCode: String,
+        /** The PC asked for acoustic code exchange (off by default on the PC). */
+        val acoustic: Boolean,
         private val sendConfirm: () -> Boolean,
         private val sendReject: () -> Unit
     ) {
@@ -305,6 +344,8 @@ class EdgeFlowConnectionService : Service() {
     private var running = false
     @Volatile
     private var active: Session? = null
+    @Volatile
+    private var activePcStatic: ByteArray? = null
     private val handshakesInFlight = AtomicInteger(0)
 
     private var udpSocket: DatagramSocket? = null
@@ -359,6 +400,13 @@ class EdgeFlowConnectionService : Service() {
         try { tcpServer?.close() } catch (_: Throwable) {}
         unregisterNsd()
         unregisterNetworkCallback()
+        hotspotCallback?.let { cb ->
+            try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } catch (_: Throwable) {}
+        }
+        hotspotCallback = null
+        if (boundNetwork != null) {
+            try { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) } catch (_: Throwable) {}
+        }
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         super.onDestroy()
@@ -413,7 +461,7 @@ class EdgeFlowConnectionService : Service() {
                 discoverySocket = sock
                 val buf = ByteArray(512)
                 val pkt = DatagramPacket(buf, buf.size)
-                while (running) {
+                while (running && discoverySocket === sock) {
                     try {
                         sock.receive(pkt)
                         val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
@@ -422,7 +470,7 @@ class EdgeFlowConnectionService : Service() {
                             sock.send(DatagramPacket(reply, reply.size, pkt.socketAddress))
                         }
                     } catch (_: Throwable) {
-                        if (!running) break
+                        if (!running || discoverySocket !== sock || sock.isClosed) break
                     }
                 }
             } catch (e: Throwable) {
@@ -445,7 +493,7 @@ class EdgeFlowConnectionService : Service() {
                 udpSocket = sock
                 val buf = ByteArray(2048)
                 val pkt = DatagramPacket(buf, buf.size)
-                while (running) {
+                while (running && udpSocket === sock) {
                     try {
                         sock.receive(pkt)
                         val s = active ?: continue
@@ -458,7 +506,7 @@ class EdgeFlowConnectionService : Service() {
                             STREAM_AUDIO_PCM -> AudioPlaybackService.pushAudioPacket(payload, payload.size)
                         }
                     } catch (_: Throwable) {
-                        if (!running) break
+                        if (!running || udpSocket !== sock || sock.isClosed) break
                     }
                 }
             } catch (e: Throwable) {
@@ -513,7 +561,8 @@ class EdgeFlowConnectionService : Service() {
         val secrets: EdgeLinkCrypto.SessionSecrets,
         val sealer: EdgeLinkCrypto.TcpSealer,
         val opener: EdgeLinkCrypto.TcpOpener,
-        val newlyPaired: Boolean
+        val newlyPaired: Boolean,
+        val viaScan: Boolean = false
     )
 
     private fun handleConnection(sock: Socket) {
@@ -542,8 +591,14 @@ class EdgeFlowConnectionService : Service() {
             // Only a fully authenticated session may replace the live one.
             active?.close()
             active = s
+            activePcStatic = hs.pcStatic
             sock.soTimeout = 0
             onStatusChanged?.invoke(true, hs.pcName, null, currentHidTier())
+            val ticket = scanTicket
+            if (hs.viaScan || (ticket != null && ticket.matches(hs.pcStatic))) {
+                scanTicket = null
+                onScanProgress?.invoke("✅ 已与「${hs.pcName}」建立加密连接", true, true)
+            }
             updateNotification("已加密连接至 ${hs.pcName} (${currentHidTier()})")
             if (!isDaemonAliveLocal && Settings.Global.getInt(contentResolver, "adb_wifi_enabled", 0) == 1) {
                 discoverAdbConnectPort()
@@ -627,6 +682,10 @@ class EdgeFlowConnectionService : Service() {
             return Handshaked(pcName, pcStatic, sec, sealer, opener, newlyPaired = false)
         }
 
+        if (pcHello.optBoolean("scan", false)) {
+            return scanHandshake(pcName, pcStatic, sec, th, sealer, opener, sock, inp, out)
+        }
+
         // Two-sided pairing. Only one pairing prompt at a time.
         val pairing = PendingPairing(
             pcName = pcName,
@@ -635,6 +694,7 @@ class EdgeFlowConnectionService : Service() {
             pcIp = sock.inetAddress?.hostAddress ?: "?",
             localCode = sec.codePhone,
             expectedPcCode = sec.codePc,
+            acoustic = pcHello.optBoolean("acoustic", false),
             sendConfirm = {
                 try {
                     sealer.writeFrame(out, EdgeLinkCrypto.MSG_PAIR_CONFIRM, EdgeLinkCrypto.confirmMac(sec.confirmPhone, th, "paired"))
@@ -674,6 +734,105 @@ class EdgeFlowConnectionService : Service() {
             return Handshaked(pcName, pcStatic, sec, sealer, opener, newlyPaired = true)
         } finally {
             if (pairing.state != PairState.PAIRED) pairing.finish(false, pairing.message.ifEmpty { "连接未建立" })
+        }
+    }
+
+    /**
+     * Scan-to-pair (the PC is showing a QR code). Only a phone holding a ticket for this exact PC
+     * key answers; it proves it read the PC screen with a MAC over the transcript and the ticket's
+     * token. Any other phone declines silently, without prompting its user.
+     */
+    private fun scanHandshake(
+        pcName: String,
+        pcStatic: ByteArray,
+        sec: EdgeLinkCrypto.SessionSecrets,
+        th: ByteArray,
+        sealer: EdgeLinkCrypto.TcpSealer,
+        opener: EdgeLinkCrypto.TcpOpener,
+        sock: Socket,
+        inp: DataInputStream,
+        out: DataOutputStream,
+    ): Handshaked? {
+        val ticket = scanTicket?.takeIf { SystemClock.elapsedRealtime() < scanTicketExpiry && it.matches(pcStatic) }
+        if (ticket == null) {
+            try { sealer.writeFrame(out, EdgeLinkCrypto.MSG_PAIR_REJECT, ByteArray(0)) } catch (_: Throwable) {}
+            return null
+        }
+        scanPcSeen = true
+        onScanProgress?.invoke("已找到电脑「$pcName」，扫码验证通过。\n请在电脑弹窗中点击「确认设备」…", false, false)
+        sealer.writeFrame(out, EdgeLinkCrypto.MSG_PAIR_CONFIRM, EdgeLinkCrypto.confirmMac(sec.confirmPhone, th, ticket.scanPurpose()))
+        sock.soTimeout = PAIRING_TIMEOUT_MS.toInt()
+        val (t, mac) = try {
+            opener.readFrame(inp)
+        } catch (_: Throwable) {
+            onScanProgress?.invoke("电脑端未确认或已断开，可重新扫码", true, false)
+            return null
+        }
+        if (t != EdgeLinkCrypto.MSG_PAIR_CONFIRM || !EdgeLinkCrypto.verifyConfirmMac(sec.confirmPc, th, "paired", mac)) {
+            onScanProgress?.invoke(if (t == EdgeLinkCrypto.MSG_PAIR_REJECT) "电脑端拒绝了连接" else "验证失败", true, false)
+            return null
+        }
+        return Handshaked(pcName, pcStatic, sec, sealer, opener, newlyPaired = true, viaScan = true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Joining the PC hotspot from a scanned code
+    // -----------------------------------------------------------------------
+
+    private var hotspotCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var boundNetwork: Network? = null
+
+    /**
+     * Connects to the PC's hotspot as a local-only network (WifiNetworkSpecifier; Android shows a
+     * one-time "connect to device" prompt) and binds this app's sockets to it, so discovery replies
+     * and real-time UDP go out over the hotspot rather than mobile data.
+     */
+    private fun joinHotspot(ssid: String, passphrase: String?): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        hotspotCallback?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Throwable) {} }
+        hotspotCallback = null
+        return try {
+            val spec = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
+                if (!passphrase.isNullOrEmpty()) setWpa2Passphrase(passphrase)
+            }.build()
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(spec)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    bindToNetwork(network)
+                    onScanProgress?.invoke("已连接电脑热点「$ssid」，等待电脑连接…", false, false)
+                }
+
+                override fun onLost(network: Network) {
+                    if (boundNetwork == network) bindToNetwork(null)
+                }
+
+                override fun onUnavailable() {
+                    onScanProgress?.invoke("未能连接热点「$ssid」。请在系统 WLAN 设置中手动连接后重新扫码", true, false)
+                }
+            }
+            cm.requestNetwork(req, cb, 60_000)
+            hotspotCallback = cb
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "joinHotspot failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun bindToNetwork(network: Network?) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        try { cm.bindProcessToNetwork(network) } catch (_: Throwable) {}
+        boundNetwork = network
+        // UDP sockets take their network when created: recreate them on the new one.
+        try { discoverySocket?.close() } catch (_: Throwable) {}
+        try { udpSocket?.close() } catch (_: Throwable) {}
+        if (running) {
+            startDiscoveryResponder()
+            startUdpServer()
         }
     }
 
