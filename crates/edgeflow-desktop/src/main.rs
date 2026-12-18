@@ -208,8 +208,8 @@ const RC_CARD_R: RECT = RECT { left: 650, top: 88, right: 824, bottom: 292 };
 const RC_T0_EDGE: RECT = RECT { left: 204, top: 306, right: 422, bottom: 356 };
 const RC_T0_SYNC: RECT = RECT { left: 438, top: 306, right: 598, bottom: 356 };
 const RC_T0_SWAP: RECT = RECT { left: 614, top: 306, right: 824, bottom: 356 };
-const RC_T0_QR_L2: RECT = RECT { left: 204, top: 368, right: 400, bottom: 412 };
-const RC_T0_HOTSPOT: RECT = RECT { left: 416, top: 368, right: 612, bottom: 412 };
+// L2 wireless-debug activation lives on the settings tab (RC_T3_QR_L2): it is not a way to connect.
+const RC_T0_HOTSPOT: RECT = RECT { left: 204, top: 368, right: 612, bottom: 412 };
 const RC_T0_POCKETFS: RECT = RECT { left: 628, top: 368, right: 824, bottom: 412 };
 
 // Tab 1 (Camera & Bidirectional Audio) controls
@@ -721,7 +721,6 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
 
             // Connection Methods Row 2 on Home Tab
             for (rc, lbl, tcol, bcol, brd) in [
-                (RC_T0_QR_L2, "无线扫码激活 L2", rgb(34, 72, 146), rgb(24, 52, 108), rgb(96, 165, 250)),
                 (RC_T0_HOTSPOT, "扫码连接手机", rgb(21, 114, 58), rgb(16, 86, 44), rgb(52, 211, 153)),
             ] {
                 let hov = rc.contains(hx, hy);
@@ -745,7 +744,7 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
                 draw_grad_card(mem_dc, S(banner), R(11), rgb(24, 46, 86), rgb(18, 34, 66), rgb(56, 189, 248), 210, 1.2);
                 SelectObject(mem_dc, f_sub); SetTextColor(mem_dc, rgb(220, 232, 255));
                 let mut rfp = S(RECT { left: banner.left + 14, top: banner.top, right: banner.right - 10, bottom: banner.bottom });
-                DrawTextW(mem_dc, to_wide(&format!("🔒 新设备需双端输入一次性验证码 · 本机指纹 {}", local_fp)).as_ptr(), -1, &mut rfp, DT_LEFT_VCENTER);
+                DrawTextW(mem_dc, to_wide(&format!("🔒 新手机：点「扫码连接手机」，用手机 EdgeFlow 扫码 · 本机指纹 {}", local_fp)).as_ptr(), -1, &mut rfp, DT_LEFT_VCENTER);
             }
         }
         1 => {
@@ -993,10 +992,6 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                         } else if RC_T0_SWAP.contains(x, y) {
                             swap_sides(&mut lock(a));
                             set_toast("已互换左右两侧手机位置");
-                        } else if RC_T0_QR_L2.contains(x, y) {
-                            let (qr_payload, _pass) = edgelink_pc::start_wireless_adb_qr_wizard();
-                            a.lock().unwrap_or_else(PoisonError::into_inner).qr_overlay = Some(("无线调试扫码激活 L2 原生光标".to_string(), qr_payload));
-                            InvalidateRect(hwnd, null_mut(), 0);
                         } else if RC_T0_HOTSPOT.contains(x, y) {
                             start_scan_ui();
                         } else if RC_T0_POCKETFS.contains(x, y) {
