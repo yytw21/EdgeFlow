@@ -173,7 +173,7 @@ pub fn connect_peers(audio_ring: Arc<AudioClockRing>, interactive: bool) {
         let peers = discover_edgelink_peers(&known_ips, Duration::from_millis(650));
         if peers.is_empty() {
             if interactive {
-                set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点");
+                set_toast("未发现手机 · 请确认手机已打开 EdgeFlow 并处于同一网络/热点；OPPO/vivo/小米等系统需在手机「应用信息 → 耗电管理」中允许 EdgeFlow 后台运行");
             }
             return;
         }

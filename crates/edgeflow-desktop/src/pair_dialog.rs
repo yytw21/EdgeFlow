@@ -226,7 +226,9 @@ unsafe fn run(pending: PendingPairing, on_done: PairCallback) {
     child("STATIC", &group_code(&pending.local_code), SS_CENTER, 20, 182, 400, 52, 0, font_code);
     let acoustic = crate::APP.get().map(|a| crate::lock(a).acoustic_pairing).unwrap_or(true);
     let sound = if acoustic { crate::acoustic_tx::start(&pending.local_code) } else { None };
-    let sound_hint = if sound.is_some() {
+    let sound_hint = if sound.is_some() && edgeflow_media_pc::audio::default_output_is_headphones() {
+        "🎧 当前声音输出为耳机，手机听不到声波，请在手机上手动输入此码"
+    } else if sound.is_some() {
         "🔊 正在用近超声波播放此码，手机靠近电脑即可自动填入"
     } else {
         "（声波配对未开启或无可用扬声器，请手动输入）"

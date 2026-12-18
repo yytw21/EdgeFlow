@@ -419,3 +419,78 @@ pub fn capture_microphone(stop: Arc<AtomicBool>, mut on_samples: impl FnMut(&[f3
         ok
     }
 }
+
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+#[repr(C)]
+struct PropVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    val: [u64; 2],
+}
+
+/// True if the default playback endpoint is headphones or a headset (the PC's near-ultrasonic
+/// pairing code then never reaches the phone's microphone). Any failure reports false.
+pub fn default_output_is_headphones() -> bool {
+    // PKEY_AudioEndpoint_FormFactor; Headphones = 3, Headset = 5.
+    const PKEY_FORM_FACTOR: PropertyKey = PropertyKey {
+        fmtid: GUID { Data1: 0x1DA5_D803, Data2: 0xD492, Data3: 0x4EDD, Data4: [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E] },
+        pid: 0,
+    };
+    unsafe {
+        let hr = CoInitializeEx(null_mut(), 0);
+        let com_owned = hr >= 0;
+        let mut enumerator: *mut c_void = null_mut();
+        let mut dev: *mut c_void = null_mut();
+        let mut store: *mut c_void = null_mut();
+        let result = 'q: {
+            if CoCreateInstance(&CLSID_MMDEVICE_ENUMERATOR, null_mut(), 0x17, &IID_IMMDEVICE_ENUMERATOR, &mut enumerator) < 0 || enumerator.is_null() {
+                break 'q false;
+            }
+            let ev = *(enumerator as *const *const *const c_void);
+            let get_def: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*ev.add(4));
+            if get_def(enumerator, 0, 0, &mut dev) < 0 || dev.is_null() {
+                break 'q false;
+            }
+            let dv = *(dev as *const *const *const c_void);
+            // IMMDevice::OpenPropertyStore(STGM_READ = 0)
+            let open: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(*dv.add(4));
+            if open(dev, 0, &mut store) < 0 || store.is_null() {
+                break 'q false;
+            }
+            let sv = *(store as *const *const *const c_void);
+            // IPropertyStore::GetValue
+            let get_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 = std::mem::transmute(*sv.add(5));
+            let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, val: [0; 2] };
+            if get_value(store, &PKEY_FORM_FACTOR, &mut pv) < 0 || pv.vt != 19 {
+                break 'q false; // VT_UI4 expected
+            }
+            let ff = pv.val[0] as u32;
+            ff == 3 || ff == 5
+        };
+        com_release(store);
+        com_release(dev);
+        com_release(enumerator);
+        if com_owned {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Run on a real machine: `cargo test -p edgeflow-media-pc -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_default_output_form_factor() {
+        println!("default output is headphones: {}", super::default_output_is_headphones());
+    }
+}
