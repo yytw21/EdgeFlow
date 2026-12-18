@@ -707,7 +707,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(inner)
         addView(scroll)
 
-        fun syncCard(title: String, sub: String, btnText: String, onClick: () -> Unit): LinearLayout {
+        fun syncCard(title: String, sub: String, btnText: String? = null, onClick: () -> Unit = {}): LinearLayout {
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = pillBg("#151922", 18, "#22293A"); setPadding(dp(16), dp(18), dp(16), dp(18))
@@ -719,12 +719,14 @@ class MainActivity : AppCompatActivity() {
             }
             left.addView(TextView(this@MainActivity).apply { text = title; setTextColor(Color.WHITE); textSize = 15f; typeface = Typeface.DEFAULT_BOLD })
             left.addView(TextView(this@MainActivity).apply { text = sub; setTextColor(Color.parseColor("#8A98B3")); textSize = 12f; setPadding(0, dp(4), 0, 0) })
+            card.addView(left)
+            if (btnText == null) return card
             val btn = TextView(this@MainActivity).apply {
                 text = btnText; gravity = Gravity.CENTER; textSize = 13f; typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE); background = pillBg("#2563EB", 14); setPadding(dp(14), dp(8), dp(14), dp(8))
                 setOnClickListener { onClick(); hapticClick() }
             }
-            card.addView(left); card.addView(btn)
+            card.addView(btn)
             return card
         }
 
@@ -744,9 +746,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        inner.addView(syncCard("跨屏拖拽原片直投", "电脑拖入屏幕边缘自动写入相册第 1 格 (IS_PENDING 1→0)", "监听中") {
-            statusLine.text = "跨屏拖拽经加密会话传输，连接电脑后即可使用"
-        })
+        inner.addView(syncCard("跨屏拖拽原片直投", "连接后，在电脑上把文件拖到屏幕边缘，原图会自动存入手机相册"))
 
         inner.addView(syncCard("增强控制（可选）", "不影响连接。开启后电脑能更顺手地控制这台手机", "设置") {
             showEnhancedControlDialog()
