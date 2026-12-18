@@ -755,8 +755,10 @@ fn activate_session(slot: usize, ip: Ipv4Addr, session: SecureSession, audio_rin
                     }
                     TCP_CLIPBOARD_SYNC => {
                         let text = String::from_utf8_lossy(&payload).to_string();
-                        write_pc_clipboard(&text);
-                        set_toast(&format!("已同步手机剪贴板: {}", text.chars().take(36).collect::<String>()));
+                        if !text.is_empty() {
+                            write_pc_clipboard(&text);
+                            set_toast(&format!("已同步手机剪贴板：{}", text.chars().filter(|c| !c.is_control()).take(30).collect::<String>()));
+                        }
                     }
                     TCP_TIER_UPDATE => {
                         let tier = String::from_utf8_lossy(&payload).trim().to_string();
@@ -1037,6 +1039,19 @@ pub fn send_to_selected_sessions(msg_type: u8, payload: &[u8]) -> usize {
         let _ = s.tx.try_send((msg_type, payload.to_vec()));
     }
     n
+}
+
+/// Queues a frame for every connected phone, selected or not. Returns how many got it.
+pub fn send_to_all_sessions(msg_type: u8, payload: &[u8]) -> usize {
+    let Some(a) = APP.get() else { return 0 };
+    let targets: Vec<SlotSessionHandle> = {
+        let g = lock(a);
+        [g.left_session.clone(), g.right_session.clone()].into_iter().flatten().filter(|s| s.is_alive()).collect()
+    };
+    for s in &targets {
+        let _ = s.tx.try_send((msg_type, payload.to_vec()));
+    }
+    targets.len()
 }
 
 /// Session for the phone on the given side, if connected.

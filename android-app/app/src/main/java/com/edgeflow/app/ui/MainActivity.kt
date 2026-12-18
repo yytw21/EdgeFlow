@@ -707,7 +707,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(inner)
         addView(scroll)
 
-        fun syncCard(title: String, sub: String, btnText: String? = null, onClick: () -> Unit = {}): LinearLayout {
+        fun syncCard(title: String, sub: String, btnText: String? = null, onClick: (TextView) -> Unit = {}): LinearLayout {
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = pillBg("#151922", 18, "#22293A"); setPadding(dp(16), dp(18), dp(16), dp(18))
@@ -724,7 +724,7 @@ class MainActivity : AppCompatActivity() {
             val btn = TextView(this@MainActivity).apply {
                 text = btnText; gravity = Gravity.CENTER; textSize = 13f; typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE); background = pillBg("#2563EB", 14); setPadding(dp(14), dp(8), dp(14), dp(8))
-                setOnClickListener { onClick(); hapticClick() }
+                setOnClickListener { onClick(this); hapticClick() }
             }
             card.addView(btn)
             return card
@@ -735,15 +735,18 @@ class MainActivity : AppCompatActivity() {
             statusLine.text = "已向电脑推送实时通知"
         })
 
-        inner.addView(syncCard("双端剪贴板同步", "一键将手机当前剪贴板内容同步至电脑", "同步到电脑") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val txt = cm.primaryClip?.getItemAt(0)?.text?.toString()
-            if (!txt.isNullOrEmpty()) {
-                client.sendClipboardToPc(txt)
-                statusLine.text = "已同步剪贴板至电脑: ${txt.take(24)}"
-            } else {
-                statusLine.text = "手机剪贴板为空"
-            }
+        val clipPrefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
+        fun clipLabel() = if (EdgeFlowConnectionService.clipboardSyncEnabled(this@MainActivity)) "自动同步 开" else "自动同步 关"
+        inner.addView(syncCard(
+            "双端剪贴板同步",
+            "任一端复制，另一端直接粘贴。手机复制的内容在回到 EdgeFlow 或使用 EdgeFlow 键盘时发给电脑（系统限制）",
+            clipLabel(),
+        ) { btn ->
+            val on = !EdgeFlowConnectionService.clipboardSyncEnabled(this@MainActivity)
+            clipPrefs.edit().putBoolean(EdgeFlowConnectionService.PREF_CLIPBOARD_SYNC, on).apply()
+            btn.text = clipLabel()
+            btn.background = pillBg(if (on) "#2563EB" else "#334155", 14)
+            statusLine.text = if (on) "已开启剪贴板自动同步" else "已关闭剪贴板自动同步"
         })
 
         inner.addView(syncCard("跨屏拖拽原片直投", "连接后，在电脑上把文件拖到屏幕边缘，原图会自动存入手机相册"))
@@ -754,6 +757,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Optional control upgrades (L1 cursor, keyboard IME, L2 wireless debugging), in one place. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android lets an app read the clipboard only while it has focus: this is when text copied
+        // in another app reaches the PC.
+        if (hasFocus) {
+            EdgeFlowConnectionService.pushPhoneClipboard(this)?.let { statusLine.text = "已自动同步剪贴板到电脑：${it.take(24)}" }
+        }
+    }
+
     private fun showEnhancedControlDialog() {
         val prefs = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE)
         val imeOn = try {

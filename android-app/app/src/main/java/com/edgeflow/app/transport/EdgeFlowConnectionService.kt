@@ -116,6 +116,35 @@ class EdgeFlowConnectionService : Service() {
         const val TCP_TIER_UPDATE = 0x61
         const val TCP_ADB_PORT_REPORT = 0x62
 
+        /** Copy on either side lands on the other side's clipboard. On by default. */
+        const val PREF_CLIPBOARD_SYNC = "clipboard_sync"
+        /** Longest clipboard text that is synced (characters), same as the PC. */
+        private const val CLIP_MAX_CHARS = 128 * 1024
+
+        fun clipboardSyncEnabled(ctx: Context): Boolean =
+            ctx.getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).getBoolean(PREF_CLIPBOARD_SYNC, true)
+
+        /**
+         * Sends the phone clipboard to the PC if it changed since the last sync. Android only lets the
+         * foreground app or the default keyboard read the clipboard, so callers are MainActivity when
+         * it gains focus, the EdgeFlow keyboard, and the service's change listener (which only fires
+         * while one of those holds). Returns the text sent, or null.
+         */
+        fun pushPhoneClipboard(ctx: Context): String? {
+            val svc = instance ?: return null
+            if (!clipboardSyncEnabled(ctx)) return null
+            val text = try {
+                (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
+            if (text.isNullOrEmpty() || text.length >= CLIP_MAX_CHARS || text == svc.lastClip) return null
+            if (!sendTcpFrame(TCP_CLIPBOARD_SYNC, text.toByteArray(Charsets.UTF_8))) return null
+            svc.lastClip = text
+            return text
+        }
+
         /** Opt-in: keep re-enabling wireless debugging (needs WRITE_SECURE_SETTINGS). Off by default. */
         const val PREF_AUTO_ADB_WIFI = "auto_revive_adb_wifi"
 
@@ -346,6 +375,10 @@ class EdgeFlowConnectionService : Service() {
     private var active: Session? = null
     @Volatile
     private var activePcStatic: ByteArray? = null
+    /** Text last synced in either direction; a clipboard change equal to it is not echoed back. */
+    @Volatile
+    private var lastClip: String? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private val handshakesInFlight = AtomicInteger(0)
 
     private var udpSocket: DatagramSocket? = null
@@ -385,6 +418,11 @@ class EdgeFlowConnectionService : Service() {
         registerNsdService()
         registerNetworkCallback()
         startTierProbeLoop()
+        try {
+            val l = ClipboardManager.OnPrimaryClipChangedListener { pushPhoneClipboard(this) }
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).addPrimaryClipChangedListener(l)
+            clipListener = l
+        } catch (_: Throwable) {}
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -400,6 +438,9 @@ class EdgeFlowConnectionService : Service() {
         try { tcpServer?.close() } catch (_: Throwable) {}
         unregisterNsd()
         unregisterNetworkCallback()
+        clipListener?.let { l ->
+            try { (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).removePrimaryClipChangedListener(l) } catch (_: Throwable) {}
+        }
         hotspotCallback?.let { cb ->
             try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } catch (_: Throwable) {}
         }
@@ -896,7 +937,10 @@ class EdgeFlowConnectionService : Service() {
                 }
                 TCP_CAM_CTRL -> onCamCtrlReceived?.invoke(String(payload, Charsets.UTF_8))
                 TCP_PLI_REQ -> onCamCtrlReceived?.invoke("{\"cmd\":\"pli\"}")
-                TCP_CLIPBOARD_SYNC -> writeAndroidClipboard(String(payload, Charsets.UTF_8))
+                TCP_CLIPBOARD_SYNC -> {
+                    val text = String(payload, Charsets.UTF_8)
+                    if (text.isNotEmpty() && clipboardSyncEnabled(this)) writeAndroidClipboard(text)
+                }
                 TCP_NOTIFICATION -> {
                     val text = String(payload, Charsets.UTF_8)
                     val parts = text.split("|", limit = 2)
@@ -1061,6 +1105,7 @@ class EdgeFlowConnectionService : Service() {
     // -----------------------------------------------------------------------
 
     private fun writeAndroidClipboard(text: String) {
+        lastClip = text
         Handler(Looper.getMainLooper()).post {
             try {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

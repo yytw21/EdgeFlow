@@ -58,6 +58,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_TIMER: u32 = 0x0113;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONDBLCLK: usize = 0x0203;
@@ -145,6 +146,7 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(uFormat: u32) -> *mut c_void;
     fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+    fn AddClipboardFormatListener(hwnd: *mut c_void) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetKeyState(nVirtKey: i32) -> i16;
     fn SendMessageTimeoutW(
@@ -266,6 +268,7 @@ struct AppState {
     always_verify: bool,
     /// Play the PC pairing code as near-ultrasound so the phone can fill it in by itself.
     acoustic_pairing: bool,
+    clipboard_sync: bool,
     left_selected: bool,  // default true (left device selected by default)
     right_selected: bool, // can be toggled independently for multi-device selection
     notifications: Vec<String>,
@@ -285,6 +288,59 @@ fn set_toast(msg: &str) {
     }
 }
 
+/// Longest clipboard text that is synced (characters).
+const CLIP_MAX_CHARS: usize = 128 * 1024;
+
+/// Text last put on, or read from, the PC clipboard by the sync. A clipboard change whose text
+/// equals it came from the phone, so it is not echoed back.
+static LAST_CLIP: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers `text` as already synced. Returns false if it was already the last synced text.
+fn note_synced_clip(text: &str) -> bool {
+    let mut last = lock(&LAST_CLIP);
+    if *last == text {
+        return false;
+    }
+    *last = text.to_string();
+    true
+}
+
+/// Called on WM_CLIPBOARDUPDATE: sends newly copied PC text to every connected phone.
+fn on_pc_clipboard_changed() {
+    let enabled = APP.get().is_some_and(|a| lock(a).clipboard_sync);
+    if !enabled {
+        return;
+    }
+    thread::spawn(|| {
+        // The copying app may still hold the clipboard open for a moment.
+        let mut txt = None;
+        for _ in 0..6 {
+            txt = read_pc_clipboard();
+            if txt.is_some() { break; }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let Some(txt) = txt else { return };
+        if txt.is_empty() || txt.chars().count() >= CLIP_MAX_CHARS || !note_synced_clip(&txt) {
+            return;
+        }
+        let n = edgelink_pc::send_to_all_sessions(TCP_CLIPBOARD_SYNC, txt.as_bytes());
+        if n > 0 {
+            set_toast(&format!("已自动同步剪贴板到手机：{}", clip_preview(&txt)));
+        }
+    });
+}
+
+fn toggle_clipboard_sync() {
+    let Some(a) = APP.get() else { return };
+    let on = { let mut g = lock(a); g.clipboard_sync = !g.clipboard_sync; persist_config(&g); g.clipboard_sync };
+    set_toast(if on { "已开启剪贴板自动同步：任一端复制，另一端直接粘贴" } else { "已关闭剪贴板自动同步" });
+}
+
+fn clip_preview(t: &str) -> String {
+    let one_line: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(30).collect();
+    if t.chars().count() > 30 { format!("{one_line}…") } else { one_line }
+}
+
 fn read_pc_clipboard() -> Option<String> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 { return None; }
@@ -294,7 +350,7 @@ fn read_pc_clipboard() -> Option<String> {
             let p = GlobalLock(h) as *const u16;
             if !p.is_null() {
                 let mut len = 0;
-                while *p.add(len) != 0 && len < 4096 { len += 1; }
+                while *p.add(len) != 0 && len < CLIP_MAX_CHARS { len += 1; }
                 res = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
                 GlobalUnlock(h);
             }
@@ -305,10 +361,16 @@ fn read_pc_clipboard() -> Option<String> {
 }
 
 fn write_pc_clipboard(text: &str) {
+    note_synced_clip(text);
     let w = to_wide(text);
     let bytes = w.len() * 2;
     unsafe {
-        if OpenClipboard(null_mut()) == 0 { return; }
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(null_mut()) != 0 { opened = true; break; }
+            thread::sleep(Duration::from_millis(40));
+        }
+        if !opened { return; }
         EmptyClipboard();
         let h = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
         if !h.is_null() {
@@ -333,6 +395,7 @@ fn persist_config(g: &AppState) {
         pc_to_phone_audio: g.pc_to_phone_audio.load(Ordering::Acquire),
         always_verify: g.always_verify,
         acoustic_pairing: g.acoustic_pairing,
+        clipboard_sync: g.clipboard_sync,
     }
     .save();
 }
@@ -566,7 +629,7 @@ const DT_LEFT_VCENTER: u32 = 0x0004 | 0x0020; // DT_VCENTER | DT_SINGLELINE
 
 unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
     let app_arc = APP.get().unwrap();
-    let (tab, active, edge_on, cs_on, ph2pc, pc2ph, toast, l_ok, l_name, l_rtt, r_ok, r_name, r_rtt, pc_w, pc_h, notifs, l_sel, r_sel, l_tier, r_tier, local_fp, qr_overlay, has_pocketfs, hx, hy) = {
+    let (tab, active, edge_on, cs_on, ph2pc, pc2ph, toast, l_ok, l_name, l_rtt, r_ok, r_name, r_rtt, pc_w, pc_h, notifs, l_sel, r_sel, l_tier, r_tier, local_fp, qr_overlay, has_pocketfs, clip_sync, hx, hy) = {
         let g = app_arc.lock().unwrap_or_else(PoisonError::into_inner);
         let c = g.hook_ctx.lock().unwrap_or_else(PoisonError::into_inner);
         // The encrypted session is the single source of truth for "online".
@@ -583,6 +646,7 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
             edgelink_pc::local_fingerprint(),
             g.qr_overlay.clone(),
             g.pocketfs_path.is_some(),
+            g.clipboard_sync,
             g.hover_x, g.hover_y,
         )
     };
@@ -765,7 +829,7 @@ unsafe fn render_frame(hdc: *mut c_void, w: i32, h: i32) {
         2 => {
             header("双端消息通知互通与剪贴板同步", "");
             button(RC_T2_SEND_NOTIF, Btn::Primary, "发送测试通知到手机");
-            button(RC_T2_SYNC_CLIP, Btn::Secondary, "同步电脑剪贴板到手机");
+            toggle_row(RC_T2_SYNC_CLIP, "剪贴板自动同步", clip_sync, 13);
 
             let box_rc = RECT { left: 204, top: 164, right: 824, bottom: 430 };
             panel(box_rc, 14, theme::BORDER);
@@ -965,13 +1029,7 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                             );
                             set_toast("已发送加密通知到手机状态栏");
                         } else if RC_T2_SYNC_CLIP.contains(x, y) {
-                            if let Some(txt) = read_pc_clipboard() {
-                                let preview: String = txt.chars().take(28).collect();
-                                edgelink_pc::send_to_selected_sessions(TCP_CLIPBOARD_SYNC, txt.as_bytes());
-                                set_toast(&format!("已加密同步电脑剪贴板到手机: {}", preview));
-                            } else {
-                                set_toast("电脑剪贴板为空");
-                            }
+                            toggle_clipboard_sync();
                         }
                     }
                     3 => {
@@ -996,6 +1054,10 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, _wp: usize, lp: 
                     _ => {}
                 }
             }
+            0
+        }
+        WM_CLIPBOARDUPDATE => {
+            on_pc_clipboard_changed();
             0
         }
         WM_TRAYICON => {
@@ -1202,7 +1264,7 @@ fn build_state_json() -> String {
     let primary = if g.left_selected && g.right_selected { "both" } else if g.right_selected { "right" } else { "left" };
     let notifs_json: Vec<String> = g.notifications.iter().map(|n| format!("\"{}\"", json_escape(n))).collect();
     format!(
-        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"fingerprint\":\"{}\",\"lat\":[{},{}],\"qr\":{},\"notifs\":[{}]}}",
+        "{{\"left_ok\":{},\"left_name\":\"{}\",\"left_rtt\":{:.2},\"right_ok\":{},\"right_name\":\"{}\",\"right_rtt\":{:.2},\"pc_w\":{},\"pc_h\":{},\"active\":\"{}\",\"primary\":\"{}\",\"left_sel\":{},\"right_sel\":{},\"edge_on\":{},\"ph2pc\":{},\"pc2ph\":{},\"pc_audio_pkts\":{},\"cam_live\":{},\"cam_rot\":{},\"toast\":\"{}\",\"always_verify\":{},\"acoustic_pairing\":{},\"clip_sync\":{},\"fingerprint\":\"{}\",\"lat\":[{},{}],\"qr\":{},\"notifs\":[{}]}}",
         g.left_session.as_ref().is_some_and(|s| s.is_alive()),
         json_escape(&g.left_name),
         g.left_rtt_ms,
@@ -1224,6 +1286,7 @@ fn build_state_json() -> String {
         json_escape(&g.toast),
         g.always_verify,
         g.acoustic_pairing,
+        g.clipboard_sync,
         json_escape(&edgelink_pc::local_fingerprint()),
         latency_json(0),
         latency_json(1),
@@ -1298,6 +1361,7 @@ fn handle_web_action(cmd: &str) -> String {
             edgelink_pc::reset_latency();
             set_toast("已清空延迟统计，重新开始采样");
         }
+        "toggle_clip_sync" => toggle_clipboard_sync(),
         "toggle_acoustic_pairing" => {
             let on = { let mut g = lock(a); g.acoustic_pairing = !g.acoustic_pairing; persist_config(&g); g.acoustic_pairing };
             set_toast(if on { "已开启声波配对：配对时扬声器播放近超声验证码" } else { "已关闭声波配对" });
@@ -1316,8 +1380,9 @@ fn handle_web_action(cmd: &str) -> String {
         }
         "sync_clip" => {
             if let Some(txt) = read_pc_clipboard() {
-                let preview: String = txt.chars().take(28).collect();
-                let n = edgelink_pc::send_to_selected_sessions(TCP_CLIPBOARD_SYNC, txt.as_bytes());
+                let preview = clip_preview(&txt);
+                note_synced_clip(&txt);
+                let n = edgelink_pc::send_to_all_sessions(TCP_CLIPBOARD_SYNC, txt.as_bytes());
                 set_toast(&if n > 0 { format!("已同步电脑剪贴板到手机: {}", preview) } else { "没有已连接的手机".to_string() });
             } else {
                 set_toast("电脑剪贴板为空");
@@ -1363,6 +1428,7 @@ fn main() {
         pc_to_phone_audio, pc_audio_sinks, pc_audio_pkts,
         always_verify: saved_cfg.always_verify,
         acoustic_pairing: saved_cfg.acoustic_pairing,
+        clipboard_sync: saved_cfg.clipboard_sync,
         left_selected: saved_cfg.left_selected, right_selected: saved_cfg.right_selected,
         notifications: Vec::new(),
         toast: "正在自动发现并连接设备...".to_string(), active_drag: None,
@@ -1395,6 +1461,7 @@ fn main() {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
             160, 120, WIN_W, WIN_H, null_mut(), null_mut(), hinst, null_mut(),
         );
+        AddClipboardFormatListener(hwnd);
         let dark: u32 = 0; // light title bar to match the light theme
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
         app_state.lock().unwrap_or_else(PoisonError::into_inner).hwnd = hwnd as usize;

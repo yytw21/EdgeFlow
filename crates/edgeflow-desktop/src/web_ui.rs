@@ -366,11 +366,15 @@ const UI_HTML: &str = r##"<!DOCTYPE html>
     <div class="page" id="p2">
       <div>
         <h2>双端消息通知互通与剪贴板同步</h2>
-        <div class="sub">实时接收手机消息通知，支持一键双向剪贴板同步</div>
+        <div class="sub">实时接收手机消息通知；剪贴板自动同步开启时，任一端复制，另一端直接粘贴</div>
       </div>
       <div class="row">
+        <div class="pill-card" onclick="act('toggle_clip_sync')">
+          <span>剪贴板自动同步</span>
+          <div class="switch" id="swClipSync"></div>
+        </div>
         <button class="btn primary" onclick="act('send_notif')">发送测试通知到手机</button>
-        <button class="btn" onclick="act('sync_clip')">同步电脑剪贴板到手机</button>
+        <button class="btn" onclick="act('sync_clip')">立即同步一次</button>
       </div>
       <div class="notif-box" id="notifBox">
         <div class="notif-item" style="color:var(--muted)">暂无手机通知 · 在手机「互联」页发送测试通知即可实时显示在此</div>
@@ -503,6 +507,7 @@ async function poll() {
       qm.dataset.svg = '';
     }
     document.getElementById('swAlwaysVerify').classList.toggle('on', !!s.always_verify);
+    document.getElementById('swClipSync').classList.toggle('on', !!s.clip_sync);
     document.getElementById('swAcoustic').classList.toggle('on', !!s.acoustic_pairing);
     document.getElementById('fpLine').textContent = '本机密钥指纹：' + (s.fingerprint || '-');
 

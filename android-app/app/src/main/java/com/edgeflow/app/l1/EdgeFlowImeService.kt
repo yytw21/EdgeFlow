@@ -44,6 +44,12 @@ class EdgeFlowImeService : InputMethodService() {
 
     override fun onEvaluateInputViewShown(): Boolean = false
 
+    override fun onStartInput(attribute: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        // As the default keyboard EdgeFlow may read the clipboard in the background.
+        com.edgeflow.app.transport.EdgeFlowConnectionService.pushPhoneClipboard(this)
+    }
+
     private fun handleKey(action: Int, keyCode: Int, metaMask: Int) {
         val ic = currentInputConnection ?: return
         if (action != 0) return // process on key DOWN
