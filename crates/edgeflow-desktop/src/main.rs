@@ -140,6 +140,7 @@ extern "system" {
     fn LoadIconW(hInstance: *mut c_void, lpIconName: *const u16) -> *mut c_void;
     fn LoadImageW(hInst: *mut c_void, name: *const u16, img_type: u32, cx: i32, cy: i32, fuLoad: u32) -> *mut c_void;
     fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
+    fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut c_void;
     fn GetClientRect(hWnd: *mut c_void, lpRect: *mut RECT) -> i32;
     fn OpenClipboard(hWndNewOwner: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
@@ -163,6 +164,8 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
+    fn CreateMutexW(lpMutexAttributes: *mut c_void, bInitialOwner: i32, lpName: *const u16) -> *mut c_void;
+    fn GetLastError() -> u32;
     fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
     fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(hMem: *mut c_void) -> i32;
@@ -1394,6 +1397,18 @@ fn handle_web_action(cmd: &str) -> String {
 }
 
 fn main() {
+    let _single_instance_mutex = unsafe {
+        let mtx = CreateMutexW(null_mut(), 1, to_wide("Local\\EdgeFlowDesktopSingleInstance").as_ptr());
+        if !mtx.is_null() && GetLastError() == 183 {
+            let existing = FindWindowW(to_wide("EdgeFlow2UltimateUI").as_ptr(), null_mut());
+            if !existing.is_null() {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            return;
+        }
+        mtx
+    };
     enable_per_monitor_dpi();
     ui_gdiplus::init_gdiplus();
     let saved_cfg = config::EdgeFlowConfig::load();
