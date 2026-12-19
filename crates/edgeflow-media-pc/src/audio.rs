@@ -187,7 +187,7 @@ pub fn spawn_wasapi_loopback_to_phone(
             let is_float = mix.wFormatTag == 3 || (mix.wFormatTag == 0xFFFE && bps == 32);
 
             // Pure AUDCLNT_STREAMFLAGS_LOOPBACK (0x00020000) with native MixFormat works on 100% of headsets/DACs
-            if (init)(ac, 0, 0x0002_0000, 250_000, 0, mix_ptr, null_mut()) < 0 {
+            if (init)(ac, 0, 0x0002_0000, 100_000, 0, mix_ptr, null_mut()) < 0 {
                 thread::sleep(Duration::from_millis(800));
                 continue;
             }
@@ -262,7 +262,7 @@ pub fn spawn_wasapi_loopback_to_phone(
                         break;
                     }
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
             thread::sleep(Duration::from_millis(300));
         }

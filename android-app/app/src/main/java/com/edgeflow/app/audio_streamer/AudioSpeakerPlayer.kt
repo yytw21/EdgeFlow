@@ -59,7 +59,7 @@ class AudioSpeakerPlayer {
         synchronized(jitterLock) {
             if (lastPlayedSeq < 0 || seq > lastPlayedSeq || (lastPlayedSeq - seq) > 1000L) {
                 jitterQueue[seq] = pcmShorts
-                while (jitterQueue.size > 8) {
+                while (jitterQueue.size > 4) {
                     jitterQueue.pollFirstEntry()
                 }
                 jitterLock.notifyAll()
@@ -136,11 +136,12 @@ class AudioSpeakerPlayer {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 16384))
+            .setBufferSizeInBytes(maxOf(minBuf, 3840))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        // Playback thread: drains Jitter Buffer smoothly into AudioTrack with 30ms pre-buffer
+        // Playback thread: drains Jitter Buffer smoothly into AudioTrack with 20ms pre-buffer
         playThread = Thread({
             var playing = false
             try {
@@ -148,8 +149,8 @@ class AudioSpeakerPlayer {
                     var pcm: ShortArray? = null
                     synchronized(jitterLock) {
                         if (!playing) {
-                            // Pre-buffer 3 packets (~30ms) before starting playback to absorb Wi-Fi jitter
-                            if (jitterQueue.size < 3) {
+                            // Pre-buffer 2 packets (~20ms) before starting playback
+                            if (jitterQueue.size < 2) {
                                 jitterLock.wait(500)
                             }
                             if (jitterQueue.size >= 2) {
