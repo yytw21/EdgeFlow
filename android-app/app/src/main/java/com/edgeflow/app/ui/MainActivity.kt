@@ -706,85 +706,85 @@ class MainActivity : AppCompatActivity() {
         quickScroll.addView(quickRow)
         addView(quickScroll)
 
-        // WeChat-style bottom input bar docked right above system soft keyboard
-        var autoEnterOnSend = false
+        // WeChat-style bottom input bar docked right above system soft keyboard (zero-click real-time stream)
         val inputRow = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg("#151922", 18, "#2A344B")
-            setPadding(dp(12), dp(6), dp(8), dp(6))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
-        val input = EditText(this@MainActivity).apply {
-            hint = "点此用手机输入法打字，发送上屏到电脑..."
+        var flushingRealtime = false
+        val input = object : EditText(this@MainActivity) {
+            override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
+                val base = super.onCreateInputConnection(outAttrs) ?: return null
+                return object : android.view.inputmethod.InputConnectionWrapper(base, true) {
+                    override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                        if (text.isNullOrEmpty() && beforeLength > 0) {
+                            repeat(beforeLength) { client.sendKeyTap(0x08) }
+                            return true
+                        }
+                        return super.deleteSurroundingText(beforeLength, afterLength)
+                    }
+
+                    override fun sendKeyEvent(event: android.view.KeyEvent): Boolean {
+                        if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                            when (event.keyCode) {
+                                android.view.KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
+                                    client.sendKeyTap(0x08)
+                                    return true
+                                }
+                                android.view.KeyEvent.KEYCODE_ENTER -> {
+                                    client.sendKeyTap(0x0D)
+                                    return true
+                                }
+                            }
+                        }
+                        return super.sendKeyEvent(event)
+                    }
+                }
+            }
+        }.apply {
+            hint = "点此用手机输入法打字，选词后实时直输电脑..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 14.5f
             background = null
-            maxLines = 3
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 2
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NONE
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         halfKbdInput = input
 
-        fun dispatchTypedText() {
-            val txt = input.text?.toString() ?: ""
-            if (txt.isEmpty()) {
-                client.sendKeyTap(0x0D)
-                return
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (flushingRealtime || s == null || s.isEmpty()) return
+                if (android.view.inputmethod.BaseInputConnection.getComposingSpanStart(s) != -1) return
+                val committed = s.toString()
+                flushingRealtime = true
+                s.clear()
+                flushingRealtime = false
+                for (ch in committed) {
+                    if (ch == '\n') client.sendKeyTap(0x0D) else client.sendTextChar(ch)
+                }
             }
-            for (ch in txt) {
-                if (ch == '\n') client.sendKeyTap(0x0D) else client.sendTextChar(ch)
-            }
-            if (autoEnterOnSend) client.sendKeyTap(0x0D)
-            input.setText("")
-        }
+        })
 
         input.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
-                dispatchTypedText()
-                hapticClick()
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            ) {
+                client.sendKeyTap(0x0D)
                 true
             } else {
                 false
             }
         }
 
-        val enterChip = TextView(this@MainActivity).apply {
-            text = "发后↵"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#94A3B8"))
-            background = pillBg("#1E2433", 10)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener {
-                autoEnterOnSend = !autoEnterOnSend
-                background = pillBg(if (autoEnterOnSend) "#1E3A6E" else "#1E2433", 10, if (autoEnterOnSend) "#38BDF8" else null)
-                setTextColor(Color.parseColor(if (autoEnterOnSend) "#E0F2FE" else "#94A3B8"))
-                hapticClick()
-            }
-        }
-
-        val sendBtn = TextView(this@MainActivity).apply {
-            text = "发送"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            background = pillBg("#2563EB", 14)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            setOnClickListener {
-                dispatchTypedText()
-                hapticClick()
-            }
-        }
-
         inputRow.addView(input)
-        inputRow.addView(enterChip)
-        inputRow.addView(sendBtn)
         addView(inputRow)
     }
 
