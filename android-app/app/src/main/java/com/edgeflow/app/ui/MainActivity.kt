@@ -642,6 +642,25 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         hdr.addView(TextView(this@MainActivity).apply {
+            text = "⌨ 键盘"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#1A2130", 14, "#2A344B")
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                hapticClick()
+                halfKbdInput?.let { inp ->
+                    inp.requestFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                    imm.showSoftInput(inp, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        })
+        hdr.addView(TextView(this@MainActivity).apply {
             text = "⇄ 横屏全键盘"
             setTextColor(Color.parseColor("#E0F2FE"))
             textSize = 12f
@@ -706,14 +725,7 @@ class MainActivity : AppCompatActivity() {
         quickScroll.addView(quickRow)
         addView(quickScroll)
 
-        // WeChat-style bottom input bar docked right above system soft keyboard (zero-click real-time stream)
-        val inputRow = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = pillBg("#151922", 18, "#2A344B")
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
+        // Hidden 1px IME bridge so the system keyboard stays active without any extra box on screen
         var flushingRealtime = false
         val input = object : EditText(this@MainActivity) {
             override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
@@ -745,15 +757,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.apply {
-            hint = "点此用手机输入法打字，选词后实时直输电脑..."
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.WHITE)
-            textSize = 14.5f
+            alpha = 0f
             background = null
-            maxLines = 2
+            setPadding(0, 0, 0, 0)
+            isCursorVisible = false
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NONE
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(1, 1)
         }
         halfKbdInput = input
 
@@ -784,8 +794,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        inputRow.addView(input)
-        addView(inputRow)
+        addView(input)
     }
 
     private fun buildHidTab(): FrameLayout = FrameLayout(this).apply {
