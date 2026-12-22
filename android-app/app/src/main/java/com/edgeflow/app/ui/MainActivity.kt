@@ -933,12 +933,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        EdgeFlowConnectionService.onUiForegroundChanged(this, true)
         linkUi.removeCallbacks(linkTicker)
         linkUi.post(linkTicker)
     }
 
     override fun onPause() {
         linkUi.removeCallbacks(linkTicker)
+        EdgeFlowConnectionService.onUiForegroundChanged(this, false)
         super.onPause()
     }
 

@@ -88,6 +88,7 @@ class EdgeFlowConnectionService : Service() {
         const val MAX_CODE_ATTEMPTS = 5
         /** A scanned QR code is used for at most this long (the PC withdraws it after 5 min). */
         const val SCAN_TICKET_TTL_MS = 300_000L
+        private const val IDLE_SHUTDOWN_MS = 5 * 60 * 1000L
         private const val MAX_CONCURRENT_HANDSHAKES = 4
 
         const val STREAM_UDP_HELLO = 0x00
@@ -221,6 +222,18 @@ class EdgeFlowConnectionService : Service() {
 
         /** Joins the PC's hotspot from the scanned code (Android asks the user once). */
         fun joinPcHotspot(ssid: String, passphrase: String?): Boolean = instance?.joinHotspot(ssid, passphrase) ?: false
+
+        @Volatile private var uiForeground = false
+        @Volatile private var lastActiveElapsedMs = 0L
+
+        fun onUiForegroundChanged(context: Context, foreground: Boolean) {
+            uiForeground = foreground
+            lastActiveElapsedMs = SystemClock.elapsedRealtime()
+            if (foreground) {
+                start(context)
+                AudioPlaybackService.start(context)
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, EdgeFlowConnectionService::class.java)
@@ -412,6 +425,7 @@ class EdgeFlowConnectionService : Service() {
         super.onCreate()
         instance = this
         running = true
+        lastActiveElapsedMs = SystemClock.elapsedRealtime()
         identity = EdgeLinkCrypto.loadOrCreateIdentity(this)
 
         ensureNotificationChannels()
@@ -440,7 +454,7 @@ class EdgeFlowConnectionService : Service() {
         } catch (_: Throwable) {}
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
     override fun onDestroy() {
         running = false
@@ -672,6 +686,7 @@ class EdgeFlowConnectionService : Service() {
                 s.close()
                 if (active === s) {
                     active = null
+                    lastActiveElapsedMs = SystemClock.elapsedRealtime()
                     onStatusChanged?.invoke(false, s.pcName, null, currentHidTier())
                     updateNotification("等待电脑自动重连...")
                 }
@@ -1024,6 +1039,21 @@ class EdgeFlowConnectionService : Service() {
                     sendTcpFrame(TCP_TIER_UPDATE, tier.toByteArray(Charsets.UTF_8))
                 }
                 if (!isDaemonAliveLocal && autoReviveEnabled()) tryAutoReviveWirelessAdb()
+                val busy = active?.alive == true || uiForeground || pendingPairing.get() != null || scanTicket != null
+                if (busy) {
+                    lastActiveElapsedMs = SystemClock.elapsedRealtime()
+                } else if (SystemClock.elapsedRealtime() - lastActiveElapsedMs >= IDLE_SHUTDOWN_MS) {
+                    Log.i(TAG, "Idle >5min without PC connection; stopping background services to save battery")
+                    AudioPlaybackService.stop(this@EdgeFlowConnectionService)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                    stopSelf()
+                    break
+                }
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
             }
         }, "EdgeFlow-TierProbe").apply { isDaemon = true; start() }
