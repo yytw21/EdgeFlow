@@ -427,6 +427,7 @@ class MainActivity : AppCompatActivity() {
                 inFullscreenKeyboard = true
                 lastBackPressMs = 0L
                 topBar.visibility = View.GONE
+                linkCard.visibility = View.GONE
                 statusLine.visibility = View.GONE
                 navDock.visibility = View.GONE
                 root.setPadding(0, 0, 0, 0)
@@ -452,6 +453,7 @@ class MainActivity : AppCompatActivity() {
                 landscapeTouchpadOverlay.visibility = View.GONE
                 kbdHintBanner.visibility = View.GONE
                 topBar.visibility = View.VISIBLE
+                linkCard.visibility = View.VISIBLE
                 statusLine.visibility = View.VISIBLE
                 navDock.visibility = View.VISIBLE
                 root.setPadding(dp(18), dp(40), dp(18), dp(20))
@@ -484,6 +486,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 inFullscreenCamera = true
                 topBar.visibility = View.GONE
+                linkCard.visibility = View.GONE
                 statusLine.visibility = View.GONE
                 navDock.visibility = View.GONE
                 root.setPadding(0, 0, 0, 0)
@@ -501,6 +504,7 @@ class MainActivity : AppCompatActivity() {
             camStreamer.stop()
             camOverlay.visibility = View.GONE
             topBar.visibility = View.VISIBLE
+            linkCard.visibility = View.VISIBLE
             statusLine.visibility = View.VISIBLE
             navDock.visibility = View.VISIBLE
             root.setPadding(dp(18), dp(40), dp(18), dp(20))
