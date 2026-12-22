@@ -26,7 +26,8 @@ class FullKeyboardView(
     context: Context,
     private val client: EdgeFlowClient,
     private val onHaptic: () -> Unit,
-    private val onSwipeToLandscapeTouchpad: () -> Unit = {}
+    private val onSwipeToLandscapeTouchpad: () -> Unit = {},
+    private val onSwitchToHalfScreen: () -> Unit = {}
 ) : FrameLayout(context) {
 
     private data class KeySpec(
@@ -144,10 +145,28 @@ class FullKeyboardView(
 
         gridContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(4), dp(34), dp(4), dp(4))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         addView(gridContainer)
+
+        val modeSwitchBtn = TextView(context).apply {
+            text = "⇄ 半屏输入"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E0F2FE"))
+            background = keyBg("#1E3A6E", "#38BDF8", 1)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(4)
+                marginEnd = dp(8)
+            }
+            setOnClickListener {
+                onHaptic()
+                onSwitchToHalfScreen()
+            }
+        }
+        addView(modeSwitchBtn)
 
         editBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL

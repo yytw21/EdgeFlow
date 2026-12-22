@@ -46,10 +46,13 @@ class MainActivity : AppCompatActivity() {
     private var airMouseOn = false
     private var touchpadDpi = 1.55f
     private var inFullscreenKeyboard = false
+    private var useHalfScreenKbd = false
     private var inFullscreenCamera = false
     private var inLandscapeTouchpad = false
     private var lastBackPressMs = 0L
     private lateinit var statusLine: TextView
+    private var halfKbdInput: EditText? = null
+    private var toggleHalfScreenKbd: (() -> Unit)? = null
     private val linkUi = android.os.Handler(android.os.Looper.getMainLooper())
     private var refreshLink: () -> Unit = {}
     private val linkTicker = object : Runnable {
@@ -80,6 +83,7 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = Color.parseColor("#0B0D12")
         window.navigationBarColor = Color.parseColor("#0B0D12")
         touchpadDpi = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).getFloat("dpi", 1.55f)
+        useHalfScreenKbd = getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).getBoolean("half_kbd", false)
 
         client = EdgeFlowClient()
         airMouse = AirMouseEngine(this) { dx, dy -> client.sendHidMove(dx, dy) }
@@ -223,18 +227,22 @@ class MainActivity : AppCompatActivity() {
             context = this,
             client = client,
             onHaptic = { hapticClick() },
-            onSwipeToLandscapeTouchpad = { openLandscapeTouchpad?.invoke() }
+            onSwipeToLandscapeTouchpad = { openLandscapeTouchpad?.invoke() },
+            onSwitchToHalfScreen = { toggleHalfScreenKbd?.invoke() }
         )
+        val tabHalfKbd = buildHalfScreenKbdTab()
         client.onHostKeyState = { caps, zh, known ->
             runOnUiThread { tabKbd.syncHostKeyState(caps, zh, known) }
         }
         val tabMedia = buildMediaTab()
         val tabSync = buildSyncTab()
         tabKbd.visibility = View.GONE
+        tabHalfKbd.visibility = View.GONE
         tabMedia.visibility = View.GONE
         tabSync.visibility = View.GONE
         contentHost.addView(tabHid)
         contentHost.addView(tabKbd)
+        contentHost.addView(tabHalfKbd)
         contentHost.addView(tabMedia)
         contentHost.addView(tabSync)
 
@@ -422,7 +430,29 @@ class MainActivity : AppCompatActivity() {
                 b.background = pillBg(if (bi == idx) "#2563EB" else "#151922", 20)
                 b.setTextColor(Color.parseColor(if (bi == idx) "#FFFFFF" else "#94A3B8"))
             }
-            if (idx == 1) {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            if (idx == 1 && useHalfScreenKbd) {
+                tabKbd.visibility = View.GONE
+                tabHalfKbd.visibility = View.VISIBLE
+                inFullscreenKeyboard = false
+                inLandscapeTouchpad = false
+                landscapeTouchpadOverlay.visibility = View.GONE
+                kbdHintBanner.visibility = View.GONE
+                topBar.visibility = View.VISIBLE
+                linkCard.visibility = View.GONE
+                statusLine.visibility = View.GONE
+                navDock.visibility = View.VISIBLE
+                root.setPadding(dp(18), dp(36), dp(18), dp(12))
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+                halfKbdInput?.post {
+                    halfKbdInput?.requestFocus()
+                    imm.showSoftInput(halfKbdInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            } else if (idx == 1) {
+                tabHalfKbd.visibility = View.GONE
+                halfKbdInput?.let { imm.hideSoftInputFromWindow(it.windowToken, 0) }
                 // Enter TRUE pure fullscreen keyboard mode (ONLY keyboard on screen!)
                 inFullscreenKeyboard = true
                 lastBackPressMs = 0L
@@ -441,13 +471,15 @@ class MainActivity : AppCompatActivity() {
                         or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                         or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                 )
-                kbdHintBanner.text = "连续按两次返回退出 · 长按任意键 3 秒自定义按键位置与大小"
+                kbdHintBanner.text = "连续按两次返回退出 · 右上角可切换「半屏输入」"
                 kbdHintBanner.visibility = View.VISIBLE
                 kbdHintBanner.bringToFront()
                 kbdHintBanner.removeCallbacks(null)
                 kbdHintBanner.postDelayed({ kbdHintBanner.visibility = View.GONE }, 3000L)
                 tabKbd.showCornerHints()
             } else {
+                tabHalfKbd.visibility = View.GONE
+                halfKbdInput?.let { imm.hideSoftInputFromWindow(it.windowToken, 0) }
                 inFullscreenKeyboard = false
                 inLandscapeTouchpad = false
                 landscapeTouchpadOverlay.visibility = View.GONE
@@ -461,6 +493,11 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             }
+        }
+        toggleHalfScreenKbd = {
+            useHalfScreenKbd = !useHalfScreenKbd
+            getSharedPreferences("edgeflow_prefs", Context.MODE_PRIVATE).edit().putBoolean("half_kbd", useHalfScreenKbd).apply()
+            switchTab(1)
         }
 
         navLabels.forEachIndexed { idx, lbl ->
@@ -586,6 +623,169 @@ class MainActivity : AppCompatActivity() {
             "zoom" -> cmd.optDouble("ratio", Double.NaN).takeIf { !it.isNaN() }?.let { camStreamer.setZoom(it.toFloat()) }
             "torch" -> camStreamer.toggleTorch()
         }
+    }
+
+    private fun buildHalfScreenKbdTab(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(8), 0, dp(4))
+
+        // Top header bar with one-tap switch back to Landscape Full Keyboard
+        val hdr = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        hdr.addView(TextView(this@MainActivity).apply {
+            text = "半屏输入 · 使用手机输入法打字到电脑"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(TextView(this@MainActivity).apply {
+            text = "⇄ 横屏全键盘"
+            setTextColor(Color.parseColor("#E0F2FE"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg("#1E3A6E", 14, "#38BDF8")
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener {
+                hapticClick()
+                toggleHalfScreenKbd?.invoke()
+            }
+        })
+        addView(hdr)
+
+        // Upper Touchpad area so user can point & click any PC input box without switching tabs
+        val pad = TouchpadView(this@MainActivity).apply {
+            text = "上方触控板 · 滑动移鼠标 / 轻点左键 / 双指滚动"
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+            gravity = Gravity.CENTER
+            background = pillBg("#121620", 16, "#1E2636")
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        addView(pad)
+
+        // Quick PC shortcut keys strip
+        val quickScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val quickRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+        fun quickKey(lbl: String, onTap: () -> Unit) {
+            quickRow.addView(TextView(this@MainActivity).apply {
+                text = lbl
+                setTextColor(Color.parseColor("#E2E8F0"))
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = pillBg("#1A2130", 10, "#2A344B")
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(6)
+                }
+                setOnClickListener { onTap(); hapticClick() }
+            })
+        }
+        quickKey("Esc") { client.sendKeyTap(0x1B) }
+        quickKey("Tab") { client.sendKeyTap(0x09) }
+        quickKey("⌫ 退格") { client.sendKeyTap(0x08) }
+        quickKey("↵ 回车") { client.sendKeyTap(0x0D) }
+        quickKey("Ctrl+C") { client.sendKey(0xA2, true); client.sendKeyTap(0x43); client.sendKey(0xA2, false) }
+        quickKey("Ctrl+V") { client.sendKey(0xA2, true); client.sendKeyTap(0x56); client.sendKey(0xA2, false) }
+        quickKey("Ctrl+A") { client.sendKey(0xA2, true); client.sendKeyTap(0x41); client.sendKey(0xA2, false) }
+        quickKey("Win") { client.sendKeyTap(0x5B) }
+        quickKey("←") { client.sendKeyTap(0x25) }
+        quickKey("↑") { client.sendKeyTap(0x26) }
+        quickKey("↓") { client.sendKeyTap(0x28) }
+        quickKey("→") { client.sendKeyTap(0x27) }
+        quickScroll.addView(quickRow)
+        addView(quickScroll)
+
+        // WeChat-style bottom input bar docked right above system soft keyboard
+        var autoEnterOnSend = false
+        val inputRow = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg("#151922", 18, "#2A344B")
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val input = EditText(this@MainActivity).apply {
+            hint = "点此用手机输入法打字，发送上屏到电脑..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            background = null
+            maxLines = 3
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        halfKbdInput = input
+
+        fun dispatchTypedText() {
+            val txt = input.text?.toString() ?: ""
+            if (txt.isEmpty()) {
+                client.sendKeyTap(0x0D)
+                return
+            }
+            for (ch in txt) {
+                if (ch == '\n') client.sendKeyTap(0x0D) else client.sendTextChar(ch)
+            }
+            if (autoEnterOnSend) client.sendKeyTap(0x0D)
+            input.setText("")
+        }
+
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                dispatchTypedText()
+                hapticClick()
+                true
+            } else {
+                false
+            }
+        }
+
+        val enterChip = TextView(this@MainActivity).apply {
+            text = "发后↵"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = pillBg("#1E2433", 10)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                autoEnterOnSend = !autoEnterOnSend
+                background = pillBg(if (autoEnterOnSend) "#1E3A6E" else "#1E2433", 10, if (autoEnterOnSend) "#38BDF8" else null)
+                setTextColor(Color.parseColor(if (autoEnterOnSend) "#E0F2FE" else "#94A3B8"))
+                hapticClick()
+            }
+        }
+
+        val sendBtn = TextView(this@MainActivity).apply {
+            text = "发送"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = pillBg("#2563EB", 14)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                dispatchTypedText()
+                hapticClick()
+            }
+        }
+
+        inputRow.addView(input)
+        inputRow.addView(enterChip)
+        inputRow.addView(sendBtn)
+        addView(inputRow)
     }
 
     private fun buildHidTab(): FrameLayout = FrameLayout(this).apply {
