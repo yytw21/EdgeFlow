@@ -53,8 +53,9 @@
             android:name=".ui.ClipboardSyncActivity"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
             android:noHistory="true"
-            android:taskAffinity=""
+            android:taskAffinity="com.edgeflow.app.clipsync"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter android:label="发送到电脑">
                 <action android:name="android.intent.action.PROCESS_TEXT" />
@@ -75,6 +76,16 @@
             android:name=".transport.EdgeFlowConnectionService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <service
+            android:name=".ui.EdgeFlowClipTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_share"
+            android:label="同步剪贴板"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <service
             android:name=".l1.EdgeFlowAccessibilityService"
             android:exported="true"
