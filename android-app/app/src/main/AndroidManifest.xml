@@ -49,6 +49,24 @@
             android:taskAffinity="com.edgeflow.app.pairing"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
+        <activity
+            android:name=".ui.ClipboardSyncActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter android:label="发送到电脑">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter android:label="发送到 EdgeFlow 电脑">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
         <service
             android:name=".audio_streamer.AudioPlaybackService"
             android:exported="false"

@@ -146,6 +146,15 @@ class EdgeFlowConnectionService : Service() {
             return text
         }
 
+        /** Explicitly sends text to the PC clipboard (used by ProcessText, Share, and Notification Sync). */
+        fun sendClipboardText(ctx: Context, text: String): Boolean {
+            val svc = instance ?: return false
+            if (text.isEmpty() || text.length >= CLIP_MAX_CHARS) return false
+            if (!sendTcpFrame(TCP_CLIPBOARD_SYNC, text.toByteArray(Charsets.UTF_8))) return false
+            svc.lastClip = text
+            return true
+        }
+
         /** What the phone UI shows about the link to the PC. */
         data class LinkStatus(val connected: Boolean, val pcName: String, val tier: String, val sinceMs: Long)
 
@@ -1202,11 +1211,25 @@ class EdgeFlowConnectionService : Service() {
             Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val clipIntent = Intent(this, com.edgeflow.app.ui.ClipboardSyncActivity::class.java).apply {
+            action = com.edgeflow.app.ui.ClipboardSyncActivity.ACTION_SYNC_CLIPBOARD
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
+        }
+        val clipPi = PendingIntent.getActivity(
+            this, 27215, clipIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val clipAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_share,
+            "同步剪贴板",
+            clipPi
+        ).build()
         return notificationBuilder(CHANNEL_ID)
             .setContentTitle("EdgeFlow")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pi)
+            .addAction(clipAction)
             .setOngoing(true)
             .build()
     }
