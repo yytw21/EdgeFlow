@@ -1038,7 +1038,13 @@ class MainActivity : AppCompatActivity() {
         // Android lets an app read the clipboard only while it has focus: this is when text copied
         // in another app reaches the PC.
         if (hasFocus) {
-            EdgeFlowConnectionService.pushPhoneClipboard(this)?.let { statusLine.text = "已自动同步剪贴板到电脑：${it.take(24)}" }
+            fun trySyncClip() {
+                EdgeFlowConnectionService.pushPhoneClipboard(this)?.let {
+                    statusLine.text = "已自动同步剪贴板到电脑：${it.take(24)}"
+                }
+            }
+            trySyncClip()
+            linkUi.postDelayed({ trySyncClip() }, 180L)
         }
     }
 
