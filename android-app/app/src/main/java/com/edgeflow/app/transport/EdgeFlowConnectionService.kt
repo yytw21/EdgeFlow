@@ -1206,11 +1206,6 @@ class EdgeFlowConnectionService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
-        val pi = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
         val clipIntent = Intent(this, com.edgeflow.app.ui.ClipboardSyncActivity::class.java).apply {
             action = com.edgeflow.app.ui.ClipboardSyncActivity.ACTION_SYNC_CLIPBOARD
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
@@ -1225,10 +1220,10 @@ class EdgeFlowConnectionService : Service() {
             clipPi
         ).build()
         return notificationBuilder(CHANNEL_ID)
-            .setContentTitle("EdgeFlow")
+            .setContentTitle("EdgeFlow · 点此同步剪贴板到电脑")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentIntent(pi)
+            .setContentIntent(clipPi)
             .addAction(clipAction)
             .setOngoing(true)
             .build()
